@@ -91,7 +91,14 @@ LLVM 后端静态链接 LLVM 22.1：把 `LLVM_SYS_221_PREFIX` 指向 LLVM 22.1 �
 
 ## 征集反馈
 
-本仓库公开的目的是征集设计反馈。issue 入口开放——设计问题、示例中的粗糙之处、对上述取舍的异议都欢迎。[文档](docs/README.md#%E4%B8%AD%E6%96%87)是一份上手教程。
+本仓库公开的目的是征集设计反馈。
+
+- 用法问题（安装、语法、报错）：发到 [Discussions 的 Q&A](https://github.com/Prion-Lang/Prion/discussions/categories/q-a)，回答可以被标为最佳答案。
+- 缺陷与文档错误：开 Issue。
+- 设计问题、对上述取舍的异议：开 Issue，或发到 Discussions 的 Ideas。
+- 用 Prion 做出来的东西：发到 Discussions 的 Show and tell。
+
+[文档](docs/README.md#%E4%B8%AD%E6%96%87)是一份上手教程。
 
 ## License
 

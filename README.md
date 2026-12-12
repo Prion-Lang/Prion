@@ -91,7 +91,14 @@ Micro-benchmarks against C++, Rust, Zig, Go, Java, C# and Swift are in [16 · Pe
 
 ## Feedback
 
-The repository is public to collect design feedback. Issues are open — design questions, rough edges in the examples, and disagreements with the choices above are all welcome. The [documentation](docs/README.md#english) is a hands-on tutorial for the language.
+The repository is public to collect design feedback.
+
+* Usage questions (installation, syntax, error messages): ask in [Discussions Q&A](https://github.com/Prion-Lang/Prion/discussions/categories/q-a), where an answer can be marked as accepted.
+* Defects and documentation errors: open an Issue.
+* Design questions and disagreements with the choices above: open an Issue, or post in Discussions Ideas.
+* Things built with Prion: post in Show and tell.
+
+The [documentation](docs/README.md#english) is a hands-on tutorial for the language.
 
 ## License
 
