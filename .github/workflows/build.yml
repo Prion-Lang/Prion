@@ -36,9 +36,9 @@ jobs:
           created=$(gh api "users/$LOGIN" --jq .created_at)
           age=$(( ( $(date +%s) - $(date -d "$created" +%s) ) / 86400 ))
           echo "$LOGIN registered on $created, $age days ago"
-          if [ "$age" -lt 365 ]; then
+          if [ "$age" -lt 30 ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::The author account is younger than 365 days, so the check does not run on its own. A maintainer can start it by hand."
+            echo "::warning::The author account is younger than 30 days, so the check does not run on its own. A maintainer can start it by hand."
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
