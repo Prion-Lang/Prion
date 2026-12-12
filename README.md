@@ -1,10 +1,12 @@
+<p align="center"><img src="docs/assets/prion-icon.svg" width="120" height="120" alt="Prion"></p>
+
 <h1 align="center">Prion</h1>
 
 <p align="center"><a href="https://github.com/Prion-Lang/Prion/actions/workflows/build.yml"><img src="https://github.com/Prion-Lang/Prion/actions/workflows/build.yml/badge.svg" alt="build"></a></p>
 
 <p align="center"><a href="README.zh-CN.md">中文</a> | English</p>
 
-Prion is an ahead-of-time compiled language. Memory is managed by the compiler: reclamation points are computed from the program's block structure, and the runtime has no garbage collector, no pauses, and no per-object counting.
+Prion is a safe, high-performance, runtime-free general-purpose AOT programming language with an RBMM-like memory model. At compile time, the compiler builds a reference graph from the references in the source and uses it to determine the memory lifetime of each value.
 
 ## Design motivation
 
@@ -14,7 +16,7 @@ Every language must answer one question: who is responsible for memory? Manual m
 
 Prion takes none of these trade-offs. The program is structured as blocks; values live in the block that declares them; all data crossing a block boundary goes through an explicit channel. Given that structure, the compiler computes the lifetime and reclamation point of every value. The programmer writes blocks and states data flow; the compiler does the rest.
 
-The same division runs through the whole language. The syntax is small and regular. Direct memory access, C interoperability and inline assembly exist only inside `unsafe` blocks. There is no manual memory allocation. The compiler computes where memory is released from the block structure: each block runs in its own region, and when the block's chain finishes, its segments are handed back to the platform allocator in one step.
+The same division runs through the whole language. The syntax is small and regular. Direct memory access, C interoperability and inline assembly exist only inside `unsafe` blocks. There is no manual memory allocation. The compiler computes where memory is released from the block structure: a value lives as long as its block, and at the block's exit its values are freed one by one, directly through the platform allocator. There is no region or pool allocator, no reference counting, and no runtime tracking.
 
 ## Language overview
 
