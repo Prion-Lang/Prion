@@ -91,12 +91,15 @@ fn 值新鲜(
     f: &Function,
 ) -> bool {
     match r {
-        Rvalue::Call { name, .. } => prog
-            .functions
-            .iter()
-            .position(|g| &g.name == name)
-            .map(|j| 新鲜fn.contains(&j))
-            .unwrap_or(false),
+        Rvalue::Call { name, .. } => {
+            prion_ir::返回自有串(name)
+                || prog
+                    .functions
+                    .iter()
+                    .position(|g| &g.name == name)
+                    .map(|j| 新鲜fn.contains(&j))
+                    .unwrap_or(false)
+        }
         Rvalue::Const(Value::Local(x)) => 局部新鲜(prog, 定义, 新鲜fn, fi, *x, visiting, f),
         Rvalue::Const(_) => true,
         _ => false,
@@ -199,11 +202,15 @@ fn 计算归属字段(
     let mut 统计: BTreeMap<(String, String), bool> = BTreeMap::new();
     for (fi, f) in prog.functions.iter().enumerate() {
         let mut 读: BTreeSet<LocalId> = BTreeSet::new();
+        let mut 读数: BTreeMap<LocalId, usize> = BTreeMap::new();
         let mut 写数: BTreeMap<LocalId, usize> = BTreeMap::new();
         for b in &f.blocks {
             for st in &b.stmts {
                 let mut s = BTreeSet::new();
                 语句读(st, &mut s);
+                for x in &s {
+                    *读数.entry(*x).or_insert(0) += 1;
+                }
                 读.extend(s);
                 if let Some((p, _)) = st.赋值体() {
                     if p.proj.is_empty() {
@@ -223,20 +230,24 @@ fn 计算归属字段(
                 let tname = base.ty.0.trim_end_matches('*').to_string();
                 let Some(st_t) = prog.types.iter().find(|t| t.name == tname) else { continue };
                 let Some((_, ft)) = st_t.fields.iter().find(|(n, _)| n == fname) else { continue };
-                if !ft.0.ends_with('*') {
-                    continue;
-                }
-                let 子型 = ft.0.trim_end_matches('*');
-                if !prog.types.iter().any(|t| t.name == 子型) {
+                let 指子 = ft.0.ends_with('*')
+                    && prog.types.iter().any(|t| t.name == ft.0.trim_end_matches('*'));
+                let 串子 = ft.0 == "str";
+                if !指子 && !串子 {
                     continue;
                 }
                 let 合格 = match rhs {
                     Rvalue::Const(Value::Local(c)) => {
-                        写数.get(c).copied().unwrap_or(0) == 1
-                            && 读.contains(c)
-                            && 局部新鲜(prog, &定义, &新鲜fn, fi, *c, &mut BTreeSet::new(), f)
+                        let 新 = 局部新鲜(prog, &定义, &新鲜fn, fi, *c, &mut BTreeSet::new(), f);
+                        let 一次 = 写数.get(c).copied().unwrap_or(0) == 1 && 新;
+                        if 指子 {
+                            一次 && 读.contains(c)
+                        } else {
+                            串子 && 一次 && 读数.get(c).copied().unwrap_or(0) == 1
+                        }
                     }
-                    Rvalue::Const(Value::Null) => true,
+                    Rvalue::Const(Value::Null) => 指子,
+                    Rvalue::Const(Value::Str(_)) => 串子,
                     _ => false,
                 };
                 let e = 统计.entry((tname, fname.clone())).or_insert(true);
@@ -424,6 +435,8 @@ pub fn 对象挂名(prog: &mut Program, 圈尾回收开: bool) {
                                                 } else {
                                                     出.push(Stmt::DropVar { lid: lhs.base });
                                                 }
+                                            } else if !读自 {
+                                                出.push(Stmt::DropVar { lid: lhs.base });
                                             }
                                         }
                                     } else if !活别名 {
@@ -642,9 +655,14 @@ pub fn 对象挂名(prog: &mut Program, 圈尾回收开: bool) {
         for (bi, b) in f.blocks.iter().enumerate() {
             for (si, st) in b.stmts.iter().enumerate() {
                 if let Stmt::Call { name, args } = st {
-                    if name == "push" {
+                    let 值位 = match name.as_str() {
+                        "push" => 1,
+                        "put" => 2,
+                        _ => 0,
+                    };
+                    if 值位 != 0 {
                         if let (Some(Value::Local(容器lid)), Some(Value::Local(元lid))) =
-                            (args.get(0), args.get(1))
+                            (args.get(0), args.get(值位))
                         {
                             if let Some(&容器obj) = 绑.get(容器lid) {
                                 
@@ -670,11 +688,38 @@ pub fn 对象挂名(prog: &mut Program, 圈尾回收开: bool) {
                                             }
                                         }
                                     } else {
+                                        let 值构 = f
+                                            .locals
+                                            .get(源)
+                                            .map(|l| {
+                                                let t = l.ty.0.as_str();
+                                                !t.ends_with('*')
+                                                    && t != "str"
+                                                    && !prion_ir::is_container_ty(t)
+                                            })
+                                            .unwrap_or(false);
+                                        let 指元 = f
+                                            .locals
+                                            .get(*容器lid)
+                                            .map(|l| {
+                                                l.ty.0
+                                                    .strip_prefix("map(")
+                                                    .map(|r| {
+                                                        r.trim_end_matches(')')
+                                                            .split(',')
+                                                            .nth(1)
+                                                            .map(|s| s.trim().ends_with('*'))
+                                                            .unwrap_or(false)
+                                                    })
+                                                    .unwrap_or(false)
+                                            })
+                                            .unwrap_or(false);
                                         尾 = if f
                                             .locals
                                             .get(源)
                                             .map(|l| l.fn_owned)
                                             .unwrap_or(false)
+                                            || (值位 == 2 && 指元 && 值构)
                                         {
                                             Some("构")
                                         } else {
@@ -690,7 +735,9 @@ pub fn 对象挂名(prog: &mut Program, 圈尾回收开: bool) {
                                 }
                             }
                         }
-                        if let Some(Value::Local(lid)) = args.get(1) {
+                        if let Some(Value::Local(lid)) = args.get(值位) {
+                            let 串值 = f.locals.get(*lid).map(|l| l.ty.0 == "str").unwrap_or(false);
+                            if !串值 {
                             if f.locals.get(*lid).map(|l| l.fn_owned).unwrap_or(false) {
                                 if let Some(&o) = 绑.get(lid) {
                                     
@@ -729,6 +776,31 @@ pub fn 对象挂名(prog: &mut Program, 圈尾回收开: bool) {
                                     }
                                 }
                             }
+                            }
+                        }
+                    }
+                }
+                if let Stmt::Assign { lhs, rhs, .. } = st {
+                    let 元: Vec<&Value> = match rhs {
+                        Rvalue::ListLit { elems } => elems.iter().collect(),
+                        Rvalue::MapLit { pairs } => pairs.iter().map(|(_, v)| v).collect(),
+                        _ => Vec::new(),
+                    };
+                    let 值构 = 元.iter().any(|v| match v {
+                        Value::Local(lid) => f
+                            .locals
+                            .get(*lid)
+                            .map(|l| {
+                                let t = l.ty.0.as_str();
+                                !t.ends_with('*') && t != "str" && !prion_ir::is_container_ty(t)
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    });
+                    if 值构 {
+                        if let Some(&容器obj) = 绑.get(&lhs.base) {
+                            let e = 值推.entry(容器obj).or_insert((false, false));
+                            e.0 = true;
                         }
                     }
                 }

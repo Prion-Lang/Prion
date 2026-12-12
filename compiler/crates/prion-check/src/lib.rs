@@ -178,6 +178,8 @@ struct Ctx {
     val_has_value: std::collections::HashSet<(prion_types::Sym, prion_types::Sym)>,
 
     aliases: BTreeMap<String, String>,
+    
+    abis: BTreeMap<String, BTreeSet<String>>,
 }
 
 
@@ -266,9 +268,13 @@ fn is_add_fn(段: &[Token]) -> bool {
 
 
 fn is_add_outs_fn(段: &[Token]) -> bool {
+    matches!(段.first(), Some(Token::Kw("add"))) && matches!(段.get(1), Some(Token::Kw("outs")))
+}
+
+
+fn is_add_abi(段: &[Token]) -> bool {
     matches!(段.first(), Some(Token::Kw("add")))
-        && matches!(段.get(1), Some(Token::Kw("outs")))
-        && matches!(段.get(2), Some(Token::Kw("fn")))
+        && matches!(段.get(1), Some(Token::Ident(w)) if w == "abi")
 }
 
 
@@ -410,9 +416,9 @@ pub fn check(ast: &AstProgram) -> CheckResult {
         bare_ok: BTreeSet::new(),
         val_has_value: std::collections::HashSet::new(),
         aliases: 别名表,
+        abis: scan_abi(ast),
     };
 
-    
     for b in &ast.blocks {
         for st in &b.stmts {
             let toks = match st { AstStmt::Line { kind, .. } => kind.tokens(), _ => continue };
@@ -440,6 +446,27 @@ pub fn check(ast: &AstProgram) -> CheckResult {
                     ),
                     Tone::Fix,
                 );
+            }
+        }
+    }
+
+    let mut invoked_blocks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for b in &ast.blocks {
+        let mut flat_b: Vec<(位置, &TokStream, bool)> = Vec::new();
+        flatten_stmts(&b.stmts, false, &mut flat_b);
+        for (_处, 段, _nested) in flat_b.iter() {
+            let mut i = 0usize;
+            while i + 2 < 段.len() {
+                if matches!(段.get(i), Some(Token::Kw("call")))
+                    && matches!(段.get(i + 1), Some(Token::HashColon))
+                {
+                    if let Some(Token::Ident(n)) = 段.get(i + 2) {
+                        if !matches!(段.get(i + 3), Some(Token::Kw("val"))) {
+                            invoked_blocks.insert(n.to_string());
+                        }
+                    }
+                }
+                i += 1;
             }
         }
     }
@@ -475,6 +502,44 @@ pub fn check(ast: &AstProgram) -> CheckResult {
         
         let mut flat_b: Vec<(位置, &TokStream, bool)> = Vec::new();
         flatten_stmts(&b.stmts, false, &mut flat_b);
+        for (处, 段, _nested) in flat_b.iter() {
+            let mut i = 0usize;
+            while i + 3 < 段.len() {
+                if matches!(段.get(i), Some(Token::Kw("call")))
+                    && matches!(段.get(i + 1), Some(Token::HashColon))
+                    && matches!(段.get(i + 3), Some(Token::Kw("val")))
+                {
+                    if let Some(Token::Ident(块名)) = 段.get(i + 2) {
+                        let 自身 =
+                            b.name == 块名.as_ref() || b.name.rsplit('#').next() == Some(块名.as_ref());
+                        let 存在 = ast.blocks.iter().any(|x| x.name == 块名.as_ref());
+                        if !自身 && 存在 && !invoked_blocks.contains(块名.as_ref()) {
+                            let val名 = match 段.get(i + 4) {
+                                Some(Token::Str(n)) | Some(Token::Ident(n)) => n.to_string(),
+                                _ => "?".to_string(),
+                            };
+                            cx.err(
+                                *处,
+                                CheckCode::E201,
+                                &DiagParts::full(
+                                    format!("line {}", 处.行),
+                                    "cross-block read before the block starts",
+                                    format!(
+                                        "\"{}\" belongs to block \"{}\", which is never called - the value does not exist yet",
+                                        val名, 块名
+                                    ),
+                                    "a block's val is created only when that block runs",
+                                    format!("call #:{} before reading its val", 块名),
+                                )
+                                .预期("a cross-block val can only be read after its block has been called"),
+                                Tone::Fix,
+                            );
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
         for (处, 段, _nested) in flat_b.iter() {
             check_hidden_field_access(&mut cx, ast, 处, b, 段);
         }
@@ -1104,6 +1169,9 @@ fn iter_elem_ty(head: &[Token], locals: &[LocalInfo], idx: &局部索引, names:
             _ => unreachable!(),
         };
         if let Some(l) = 查局部(locals, idx, names, block, n) {
+            if l.ty == "str" {
+                return "str".into();
+            }
             if let Some(e) = elem_ty_str(&l.ty) {
                 return e;
             }
@@ -1111,6 +1179,9 @@ fn iter_elem_ty(head: &[Token], locals: &[LocalInfo], idx: &局部索引, names:
     }
     if let [Token::Ident(n)] = src {
         if let Some(l) = 查局部(locals, idx, names, block, n) {
+            if l.ty == "str" {
+                return "str".into();
+            }
             if let Some(e) = elem_ty_str(&l.ty) {
                 return e;
             }
@@ -1190,6 +1261,37 @@ fn is_add_fix(段: &[Token]) -> bool {
 
 
 
+fn scan_abi(ast: &AstProgram) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for b in &ast.blocks {
+        for st in &b.stmts {
+            let AstStmt::Struct { kind, head, body, .. } = st else { continue };
+            if *kind != prion_parser::StructKind::Abi {
+                continue;
+            }
+            let Some(Token::Ident(n) | Token::Str(n)) = head.get(2) else { continue };
+            let rules = out.entry(n.to_string()).or_default();
+            for s in body {
+                let AstStmt::Line { kind, .. } = s else { continue };
+                let 段 = kind.tokens();
+                if matches!(段.first(), Some(Token::Ident(w)) if w == "conv") {
+                    continue;
+                }
+                let 左 = match 段.first() {
+                    Some(Token::Kw(k)) => (*k).to_string(),
+                    Some(Token::Ident(n)) | Some(Token::Str(n)) => n.to_string(),
+                    _ => continue,
+                };
+                if matches!(段.get(1), Some(Token::Sym("="))) {
+                    rules.insert(左);
+                }
+            }
+        }
+    }
+    out
+}
+
+
 fn scan_types(ast: &AstProgram) -> (TypeTable, BTreeMap<String, String>) {
     let mut out: TypeTable = BTreeMap::new();
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
@@ -1216,7 +1318,6 @@ fn scan_types(ast: &AstProgram) -> (TypeTable, BTreeMap<String, String>) {
                         if 段.iter().any(|t| *t == Token::Sym("|")) {
                             out.entry(name).or_insert((处.clone(), b.file.clone(), Vec::new()));
                         } else if let Some(eq) = 段.iter().position(|t| *t == Token::Sym("=")) {
-                            
                             if let Some(t) = 段.get(eq + 1) {
                                 let target = match t {
                                     Token::Kw(k) => Some((*k).to_string()),
@@ -1817,13 +1918,13 @@ fn collect_fn(b: &AstBlock, 处: 位置, 段: &[Token], cx: &mut Ctx) {
     let _line = 处.行;
     
     let name_at = if matches!(段.get(1), Some(Token::Kw("hide"))) { 3 } else { 2 };
-    register_fn(b, 处, 段, name_at, false, false, cx);
+    register_fn(b, 处, 段, name_at, false, false, cx, None);
 }
 
 
 fn collect_rebind_fn(b: &AstBlock, 处: 位置, 段: &[Token], cx: &mut Ctx) {
     let _line = 处.行;
-    register_fn(b, 处, 段, 1, false, true, cx);
+    register_fn(b, 处, 段, 1, false, true, cx, None);
 }
 
 
@@ -1936,7 +2037,74 @@ fn check_hide_decls(ast: &AstProgram, cx: &mut Ctx) {
 
 fn collect_outs_fn(b: &AstBlock, 处: 位置, 段: &[Token], cx: &mut Ctx) {
     let _line = 处.行;
-    register_fn(b, 处, 段, 3, true, false, cx);
+    if !matches!(段.get(2), Some(Token::Sym("("))) {
+        cx.err(
+            处,
+            CheckCode::E203,
+            &DiagParts::full(
+                format!("line {}", 处.行),
+                "external function declaration",
+                "external declarations require an ABI name",
+                "",
+                "define an ABI with `add abi C:` and write `add outs(C) fn \"name\" (params) ret`",
+            )
+            .预期("every external function is bound to a declared ABI"),
+            Tone::Fix,
+        );
+        return;
+    }
+    let abi = match 段.get(3) {
+        Some(Token::Ident(n)) | Some(Token::Str(n)) => n.to_string(),
+        _ => {
+            cx.err(
+                处,
+                CheckCode::E203,
+                &DiagParts::full(
+                    format!("line {}", 处.行),
+                    "external function declaration",
+                    "`add outs(` must be followed by an ABI name",
+                    "",
+                    "write `add outs(C) fn ...`",
+                )
+                .预期("the ABI name goes inside the parentheses after outs"),
+                Tone::Fix,
+            );
+            return;
+        }
+    };
+    if !matches!(段.get(4), Some(Token::Sym(")"))) || !matches!(段.get(5), Some(Token::Kw("fn"))) {
+        cx.err(
+            处,
+            CheckCode::E203,
+            &DiagParts::full(
+                format!("line {}", 处.行),
+                "external function declaration",
+                "expected `) fn` after the ABI name",
+                "",
+                "write `add outs(C) fn \"name\" (params) ret`",
+            )
+            .预期("the declaration form is add outs(ABI) fn"),
+            Tone::Fix,
+        );
+        return;
+    }
+    if !cx.abis.contains_key(&abi) {
+        cx.err(
+            处,
+            CheckCode::E201,
+            &DiagParts::full(
+                format!("line {}", 处.行),
+                "external function declaration",
+                format!("ABI \"{}\" has not been defined", abi),
+                "",
+                format!("write `add abi {}:` first", abi),
+            )
+            .预期("external declarations reference a declared ABI"),
+            Tone::Fix,
+        );
+        return;
+    }
+    register_fn(b, 处, &段[5..], 1, true, false, cx, Some(&abi));
 }
 
 
@@ -1949,6 +2117,7 @@ fn register_fn(
     is_outs: bool,
     rebind: bool,
     cx: &mut Ctx,
+    outs_abi: Option<&str>,
 ) {
     let line = 处.行;
     let name = match 段.get(name_at) {
@@ -2000,38 +2169,43 @@ fn register_fn(
     };
     
     if is_outs {
+        let abi_name = outs_abi.unwrap_or("");
+        let rules = cx.abis.get(abi_name);
         for (pname, pty) in &params {
-            if !matches!(pty.as_ref(), "int" | "float" | "bool") {
+            let ok = rules.map(|r| r.contains(pty.as_str())).unwrap_or(false);
+            if !ok {
                 cx.err(
                     处,
                     CheckCode::E202,
                     &DiagParts::full(
                         format!("line {}", line),
                         "external function declaration",
-                        format!("parameter \"{}\" is {} - external functions accept scalars only", pname, pty),
+                        format!(
+                            "parameter \"{}\" has type {} - ABI \"{}\" has no rule for it",
+                            pname, pty, abi_name
+                        ),
                         "",
-                        "convert strings explicitly with to_c_str / from_c_str",
+                        format!("add `{} = ...` to the ABI definition", pty),
                     )
-                    .预期("external function parameters can only be int / float / bool scalars")
-                .详解("Strings crossing into C must be converted explicitly: use to_c_str(string) going in and from_c_str(pointer) coming out - this is a safety boundary; pointers must not slip through silently."),
+                    .预期("every boundary type must have a rule in the referenced ABI"),
                     Tone::Fix,
                 );
                 return;
             }
         }
-        if !matches!(ret.as_ref(), "int" | "float" | "bool") {
+        let ok = rules.map(|r| r.contains(ret.as_str())).unwrap_or(false);
+        if !ok {
             cx.err(
                 处,
                 CheckCode::E202,
                 &DiagParts::full(
                     format!("line {}", line),
                     "external function declaration",
-                    format!("return type {} - external functions accept scalars only", ret),
+                    format!("return type {} - ABI \"{}\" has no rule for it", ret, abi_name),
                     "",
-                    "convert strings explicitly with to_c_str / from_c_str",
+                    format!("add `{} = ...` to the ABI definition", ret),
                 )
-                .预期("external function returns can only be int / float / bool scalars")
-                .详解("Strings crossing into C must be converted explicitly: to_c_str(string) going in and from_c_str(pointer) coming out."),
+                .预期("every boundary type must have a rule in the referenced ABI"),
                 Tone::Fix,
             );
             return;
@@ -3373,6 +3547,51 @@ fn calls_expr(b: &AstBlock, 处: 位置, 段: &[Token], cx: &mut Ctx) {
                         }
                     }
                 }
+                if matches!(n.as_ref(), "char" | "save_file")
+                    && matches!(expr.get(i + 1), Some(Token::Sym("(")))
+                {
+                    let args = call_args(expr, i + 1);
+                    let (want, label, hint) = if n.as_ref() == "char" {
+                        (1usize, "char call", "write `char(code)` with one int code point, e.g. char(23433)")
+                    } else {
+                        (2usize, "save_file call", "write `save_file(path, content)` with exactly two arguments")
+                    };
+                    if args.len() != want {
+                        cx.err(
+                            处,
+                            CheckCode::E202,
+                            &DiagParts::full(
+                                format!("line {}", 处.行),
+                                label,
+                                format!("\"{}\" takes {} argument(s), {} given", n, want, args.len()),
+                                "",
+                                hint,
+                            )
+                            .预期("a builtin call must match its signature"),
+                            Tone::Fix,
+                        );
+                    } else if n.as_ref() == "char" {
+                        let got = infer_named(&args[0], &cx.locals, &cx.local_idx, &cx.names, &b.name, &cx.types)
+                            .or_else(|| infer(&args[0], &cx.locals, &cx.local_idx, &cx.names, &b.name, &cx.types).map(|s| s.to_string()));
+                        if let Some(got) = got {
+                            if got != UNKNOWN && got != "int" {
+                                cx.err(
+                                    处,
+                                    CheckCode::E202,
+                                    &DiagParts::full(
+                                        format!("line {}", 处.行),
+                                        label,
+                                        format!("char expects int, got {}", got),
+                                        "",
+                                        hint,
+                                    )
+                                    .预期("char takes an integer code point"),
+                                    Tone::Fix,
+                                );
+                            }
+                        }
+                    }
+                }
                 i += 1;
                 continue; 
             }
@@ -3585,7 +3804,6 @@ fn parse_qualified_call(expr: &[Token], i: usize) -> Option<(Option<String>, Str
 
 
 
-
 fn 是名字位前驱(expr: &[Token], i: usize) -> bool {
     matches!(
         expr.get(i),
@@ -3743,7 +3961,6 @@ fn scan_bare_reads(b: &AstBlock, 处: 位置, expr: &[Token], full: &[Token], cx
                 _ => {}
             }
         }
-        
         if i > 0 && 是名字位前驱(expr, i - 1) {
             i += 1;
             continue;
@@ -3867,6 +4084,9 @@ fn uses_stmts(stmts: &[AstStmt], b: &AstBlock, cx: &mut Ctx) {
                 uses_line(b, 位置{ 行: *line, 列: *col, 长: *len }, 段, cx)
             }
             AstStmt::Struct { line, col, len, head, body, kind, .. } => {
+                if *kind == prion_parser::StructKind::Abi {
+                    continue;
+                }
                 if *kind != prion_parser::StructKind::Spawn {
                     uses_expr_tokens(b, 位置{ 行: *line, 列: *col, 长: *len }, head, cx);
                 }
@@ -3908,7 +4128,7 @@ fn uses_line(b: &AstBlock, 处: 位置, 段: &[Token], cx: &mut Ctx) {
     if 段.len() == 1 && 段.first().map(是裸join词).unwrap_or(false) {
         return;
     }
-    if is_add_type(段) || is_add_fn(段) || is_add_outs_fn(段) {
+    if is_add_type(段) || is_add_fn(段) || is_add_outs_fn(段) || is_add_abi(段) {
         return;
     }
     if is_add_val(段) {
@@ -4237,7 +4457,6 @@ fn 提取整数字面量(toks: &[Token]) -> Option<i64> {
     let neg = toks[..i].iter().filter(|t| matches!(t, Token::Sym("-"))).count() % 2 == 1;
     Some(if neg { -n } else { n })
 }
-
 
 fn 展开别名(cx: &Ctx, ty: &str) -> String {
     let mut cur = ty.to_string();
@@ -5657,6 +5876,31 @@ fn conc_stmts(stmts: &[AstStmt], b: &AstBlock, cx: &mut Ctx, st: &mut 并发表)
                                         ),
                                         Tone::Fix,
                                     );
+                                }
+                            }
+                        }
+                    }
+                    for s2 in body {
+                        if let AstStmt::Line { line: l2, col: c2, len: n2, kind, .. } = s2 {
+                            let 段2 = kind.tokens();
+                            if matches!(段2.first(), Some(Token::Kw("val"))) {
+                                if let Some(Token::Str(nm)) | Some(Token::Ident(nm)) = 段2.get(1) {
+                                    let shared = st.声明.get(nm.as_ref()).map(|d| d.0).unwrap_or(false);
+                                    if shared {
+                                        cx.err(
+                                            位置 { 行: *l2, 列: *c2, 长: *n2 },
+                                            CheckCode::E201,
+                                            &DiagParts::full(
+                                                format!("line {}", l2),
+                                                "shared value write",
+                                                format!("\"{}\" is a share value - read-only across tasks, writing is not allowed", nm),
+                                                "writing a shared value would let tasks read a half-updated state",
+                                                "for mutable sharing use a library-level Mutex; share is read-only",
+                                            )
+                                            .预期("share values are read-only"),
+                                            Tone::Fix,
+                                        );
+                                    }
                                 }
                             }
                         }

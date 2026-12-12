@@ -5,7 +5,7 @@
 
 
 
-use prion_ir::{AsmForm, BinOp, Exit, Function, LocalId, Place, Proj, Program, Rvalue, Stmt, Ty, Value};
+use prion_ir::{AbiRep, AsmForm, BinOp, Exit, Function, LocalId, Place, Proj, Program, Rvalue, Stmt, Ty, Value};
 pub mod flat_emit;
 pub mod rt_emit;
 use inkwell::AddressSpace;
@@ -18,7 +18,7 @@ use inkwell::debug_info::{
 use inkwell::module::{FlagBehavior, Module};
 use inkwell::targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine};
 use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue};
+use inkwell::values::{BasicValue as _, BasicMetadataValueEnum, BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue};
 use inkwell::{IntPredicate, OptimizationLevel};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -45,7 +45,32 @@ thread_local! {
         std::cell::RefCell::new(std::collections::BTreeSet::new());
 }
 
+pub struct BackendError {
+    pub msg: String,
+    pub line: usize,
+    pub file: String,
+}
+
+thread_local! {
+    static LAST_POS: std::cell::Cell<(usize, &'static str)> = const { std::cell::Cell::new((0, "")) };
+}
+
+fn be_err(e: String) -> BackendError {
+    let (line, file) = LAST_POS.with(|c| c.get());
+    BackendError { msg: e, line, file: file.to_string() }
+}
+
 pub fn emit_object(
+    p: &Program,
+    path: &Path,
+    opt: u32,
+    debug: bool,
+    file: &str,
+) -> Result<(), BackendError> {
+    emit_object_impl(p, path, opt, debug, file).map_err(be_err)
+}
+
+fn emit_object_impl(
     p: &Program,
     path: &Path,
     opt: u32,
@@ -125,6 +150,7 @@ pub fn emit_object(
         release: !debug,
         funcs: BTreeMap::new(),
         strings: BTreeMap::new(),
+        extern_abis: extern_abi_map(p),
         want: None,
         td,
         structs: BTreeMap::new(),
@@ -142,9 +168,13 @@ pub fn emit_object(
         值入列: p.值入列.clone(),
         owned_fields: p.owned_fields.clone(),
         树释放: BTreeMap::new(),
+        字段释放: BTreeMap::new(),
+        容器释放: BTreeMap::new(),
     };
     lo.declare_types(p)?;
     lo.declare(p)?;
+    lo.声明树释放();
+    lo.建容器释放(p);
     lo.建树释放();
     rt_emit::发射(&lo.ctx, &lo.module, 视窗, !debug, file)?;
     for f in &p.functions {
@@ -152,6 +182,9 @@ pub fn emit_object(
     }
     
     lo.dbg = None;
+    if std::env::var("PRION_DUMP_PREVERIFY").as_deref() == Ok("1") {
+        let _ = std::fs::write(path.with_extension("preverify.ll"), lo.module.print_to_string().to_string());
+    }
     lo.module.verify().map_err(|e| format!("LLVM verification failed: {}", e.to_string()))?;
     
     if opt != OptimizationLevel::None {
@@ -173,6 +206,70 @@ pub fn emit_object(
 }
 
 
+#[derive(Clone)]
+pub(crate) struct ExternAbi {
+    conv: String,
+    params: Vec<Ty>,
+    arg_reps: Vec<AbiRep>,
+    ret: Ty,
+    ret_rep: AbiRep,
+}
+
+
+pub(crate) fn 减一索引<'ctx>(
+    b: &Builder<'ctx>,
+    t: inkwell::types::IntType<'ctx>,
+    iv: inkwell::values::IntValue<'ctx>,
+) -> Result<inkwell::values::IntValue<'ctx>, String> {
+    use inkwell::values::{BasicValue as _, InstructionOpcode, Operand};
+    let bv: BasicValueEnum<'ctx> = iv.into();
+    if let Some(ins) = bv.as_instruction_value() {
+        if ins.get_opcode() == InstructionOpcode::Add && ins.get_num_operands() == 2 {
+            let op = |k: u32| match ins.get_operand(k) {
+                Some(Operand::Value(v)) => Some(v),
+                _ => None,
+            };
+            if let (Some(a), Some(c)) = (op(0), op(1)) {
+                let 是一 = |v: BasicValueEnum<'ctx>| match v {
+                    BasicValueEnum::IntValue(c) => c.get_zero_extended_constant() == Some(1),
+                    _ => false,
+                };
+                if 是一(a) {
+                    if let BasicValueEnum::IntValue(v) = c {
+                        return Ok(v);
+                    }
+                }
+                if 是一(c) {
+                    if let BasicValueEnum::IntValue(v) = a {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+    }
+    b.build_int_sub(iv, t.const_int(1, false), "idx").map_err(|e| e.to_string())
+}
+
+
+pub(crate) fn extern_abi_map(p: &Program) -> BTreeMap<String, ExternAbi> {
+    p.externs
+        .iter()
+        .map(|e| {
+            (
+                e.name.clone(),
+                ExternAbi {
+                    conv: e.conv.clone(),
+                    params: e.params.clone(),
+                    arg_reps: e.arg_reps.clone(),
+                    ret: e.ret.clone(),
+                    ret_rep: e.ret_rep.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+
 struct Lower<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
@@ -181,6 +278,7 @@ struct Lower<'ctx> {
     release: bool,
     funcs: BTreeMap<String, FunctionValue<'ctx>>,
     strings: BTreeMap<String, PointerValue<'ctx>>,
+    extern_abis: BTreeMap<String, ExternAbi>,
     
     want: Option<Ty>,
     td: TargetData,
@@ -213,6 +311,8 @@ struct Lower<'ctx> {
     
     owned_fields: BTreeMap<String, std::collections::BTreeSet<String>>,
     树释放: BTreeMap<String, FunctionValue<'ctx>>,
+    字段释放: BTreeMap<String, FunctionValue<'ctx>>,
+    容器释放: BTreeMap<String, FunctionValue<'ctx>>,
 }
 
 
@@ -251,8 +351,6 @@ impl<'ctx> Lower<'ctx> {
 
     fn declare(&mut self, p: &Program) -> Result<(), String> {
         
-        let 观感 = prion_ir::形参观感(p);
-        let 发布 = self.release;
         for (i, f) in p.functions.iter().enumerate() {
             let name = if f.name == "main" {
                 "main".to_string()
@@ -272,27 +370,27 @@ impl<'ctx> Lower<'ctx> {
                 .collect();
             let fty = self.fn_type(ret, &ps, false)?;
             let fv = self.module.add_function(&name, fty, None);
-            if 发布 {
-                for (k, _l) in f.locals.iter().filter(|l| l.is_param).enumerate() {
-                    let 只读 = 观感.get(&(f.name.clone(), k)).copied() == Some(false);
-                    let 指针 = matches!(ps[k], BasicMetadataTypeEnum::PointerType(_));
-                    if 只读 && 指针 {
-                        let attr = self.ctx.create_string_attribute("noalias", "");
-                        fv.add_attribute(inkwell::attributes::AttributeLoc::Param(k as u32), attr);
-                    }
-                }
-            }
             self.funcs.insert(f.name.clone(), fv);
         }
         for e in &p.externs {
             if self.funcs.contains_key(&e.name) {
                 continue;
             }
-            let ret: Option<BasicTypeEnum<'ctx>> = Some(self.ty(&e.ret));
-            let ps: Vec<BasicMetadataTypeEnum<'ctx>> =
-                e.params.iter().map(|t| self.ty(t).into()).collect();
+            let mut ps: Vec<BasicMetadataTypeEnum<'ctx>> = Vec::new();
+            for (k, t) in e.params.iter().enumerate() {
+                let rep = e
+                    .arg_reps
+                    .get(k)
+                    .cloned()
+                    .unwrap_or(AbiRep::Int { bits: 64, signed: true });
+                ps.push(self.abi_slot_ty(t, &rep)?.into());
+            }
+            let ret: Option<BasicTypeEnum<'ctx>> = Some(self.abi_slot_ty(&e.ret, &e.ret_rep)?);
             let fty = self.fn_type(ret, &ps, false)?;
             let fv = self.module.add_function(&e.name, fty, None);
+            if let Some(cc) = Self::conv_code(&e.conv) {
+                fv.set_call_conventions(cc);
+            }
             self.funcs.insert(e.name.clone(), fv);
         }
         let roots = Self::root_names(p);
@@ -327,14 +425,25 @@ impl<'ctx> Lower<'ctx> {
                     if let Some(fdef) = p.functions.iter().find(|f| &f.name == r) {
                         for l in fdef.locals.iter().filter(|l| l.is_param) {
                             let et = l.ty.0.trim_end_matches('*').to_string();
-                            let t = self.ty(&Ty(et.clone()));
-                            let a = self.alloca(t, "slot").map_err(|e| e.to_string())?;
-                            
-                            let init: BasicValueEnum = if et == "str" {
-                                self.fmt("").into()
+                            let 是容器 = et.starts_with("list") || et.starts_with("que")
+                                || et.starts_with("stack") || et.starts_with("map");
+                            let t = if 是容器 {
+                                self.ctx.struct_type(
+                                    &[
+                                        self.ctx.i64_type().into(),
+                                        self.ctx.i64_type().into(),
+                                        self.ctx.i64_type().into(),
+                                        self.ctx.i64_type().into(),
+                                        self.ctx.ptr_type(AddressSpace::default()).into(),
+                                    ],
+                                    false,
+                                ).into()
                             } else {
-                                t.const_zero()
+                                self.ty(&Ty(et.clone()))
                             };
+                            let a = self.alloca(t, "slot").map_err(|e| e.to_string())?;
+
+                            let init: BasicValueEnum = t.const_zero();
                             self.builder.build_store(a, init).map_err(|e| e.to_string())?;
                             args.push(a.into());
                         }
@@ -543,6 +652,23 @@ impl<'ctx> Lower<'ctx> {
     }
 
     
+    fn 归属字段(&self, f: &Function, p: &Place) -> bool {
+        if p.proj.len() != 1 {
+            return false;
+        }
+        let Proj::Field(n) = &p.proj[0] else { return false };
+        let base = self.local_ty(f, p.base).0.trim_end_matches('*').to_string();
+        self.owned_fields.get(&base).map(|s| s.contains(n)).unwrap_or(false)
+    }
+
+    fn 深拷目的(f: &Function, p: &Place) -> bool {
+        if !p.proj.is_empty() {
+            return true;
+        }
+        f.locals.get(p.base).and_then(|l| l.obj).is_some()
+    }
+
+    
     fn di_ty(&self, ty: &Ty) -> Option<DIType<'ctx>> {
         let d = self.dbg.as_ref()?;
         let 名 = ty.0.trim();
@@ -584,6 +710,9 @@ impl<'ctx> Lower<'ctx> {
                 形参序 += 1;
             }
             let Some(Some(a)) = allocas.get(i) else { continue };
+            if a.as_instruction_value().is_none() {
+                continue;
+            }
             let Some(名) = l.name.as_deref().filter(|n| !n.is_empty()) else { continue };
             let Some(dt) = self.di_ty(&l.ty) else { continue };
             let 行 = (l.line.max(1)) as u32;
@@ -748,6 +877,7 @@ impl<'ctx> Lower<'ctx> {
                 let sp = b.spans.get(si).copied().unwrap_or_default();
                 let ln = sp.line;
                 self.cur_line = ln;
+                LAST_POS.with(|c| c.set((ln, "")));
                 if let Some(d) = self.dbg.as_ref() {
                     if let Some(sco) = d.scope {
                         if ln > 0 {
@@ -1132,6 +1262,28 @@ impl<'ctx> Lower<'ctx> {
     }
 
     
+    fn 提升聚合(&mut self, v: BasicValueEnum<'ctx>, 型: &str) -> Result<BasicValueEnum<'ctx>, String> {
+        if !型.ends_with('*') {
+            return Ok(v);
+        }
+        let base = 型.trim_end_matches('*');
+        let Some(st) = self.structs.get(base).cloned() else {
+            return Ok(v);
+        };
+        let BasicValueEnum::StructValue(sv) = v else {
+            return Ok(v);
+        };
+        let a = self.alloca(st, "promote")?;
+        self.builder.build_store(a, sv).map_err(|e| e.to_string())?;
+        let size = self.td.get_store_size(&st) as i64;
+        self.call_rt(
+            "prion_copy_to_parent",
+            &[self.pty(), self.ity()],
+            Some(self.pty()),
+            &[a.into(), self.ci(size)],
+        )
+    }
+
     fn to_slot(&self, v: BasicValueEnum<'ctx>) -> Result<inkwell::values::IntValue<'ctx>, String> {
         match v {
             BasicValueEnum::IntValue(i) => Ok(i),
@@ -1396,7 +1548,7 @@ impl<'ctx> Lower<'ctx> {
         Ok(())
     }
 
-    fn 建树释放(&mut self) {
+    fn 声明树释放(&mut self) {
         let pt = self.ctx.ptr_type(AddressSpace::default());
         let 名s: Vec<String> = self.owned_fields.keys().cloned().collect();
         for n in &名s {
@@ -1410,6 +1562,22 @@ impl<'ctx> Lower<'ctx> {
             };
             self.树释放.insert(n.clone(), f);
         }
+        for n in &名s {
+            let fname = format!("#字段释放_{}", n);
+            let f = match self.module.get_function(&fname) {
+                Some(f) => f,
+                None => {
+                    let ft = self.ctx.void_type().fn_type(&[pt.into()], false);
+                    self.module.add_function(&fname, ft, None)
+                }
+            };
+            self.字段释放.insert(n.clone(), f);
+        }
+    }
+
+    fn 建树释放(&mut self) {
+        let pt = self.ctx.ptr_type(AddressSpace::default());
+        let 名s: Vec<String> = self.owned_fields.keys().cloned().collect();
         for n in 名s {
             let Some(f) = self.树释放.get(&n).copied() else { continue };
             if f.get_first_basic_block().is_some() {
@@ -1436,6 +1604,11 @@ impl<'ctx> Lower<'ctx> {
                 self.builder.position_at_end(nn);
                 if let Some(sf) = self.树释放.get(&sub).copied() {
                     self.builder.build_call(sf, &[pv.into()], "").unwrap();
+                } else if ty.0 == "str" {
+                    let sf = self.rt_str_free();
+                    self.builder.build_call(sf, &[pv.into()], "").unwrap();
+                } else if let Some(cf) = self.容器释放.get(&ty.0).copied() {
+                    self.builder.build_call(cf, &[pv.into()], "").unwrap();
                 } else {
                     let free = self.rt_free();
                     self.builder.build_call(free, &[pv.into()], "").unwrap();
@@ -1447,6 +1620,224 @@ impl<'ctx> Lower<'ctx> {
             self.builder.build_call(free, &[obj.into()], "").unwrap();
             self.builder.build_return(None).unwrap();
         }
+        let 名f: Vec<String> = self.owned_fields.keys().cloned().collect();
+        for n in 名f {
+            let Some(f) = self.字段释放.get(&n).copied() else { continue };
+            if f.get_first_basic_block().is_some() {
+                continue;
+            }
+            let Some(字段s) = self.owned_fields.get(&n).cloned() else { continue };
+            let Some(st) = self.structs.get(&n).copied() else { continue };
+            let 字段 = self.type_fields.get(&n).cloned().unwrap_or_default();
+            let bb = self.ctx.append_basic_block(f, "entry");
+            self.builder.position_at_end(bb);
+            let obj = f.get_nth_param(0).unwrap().into_pointer_value();
+            for (idx, (fname, ty)) in 字段.iter().enumerate() {
+                if !字段s.contains(fname) {
+                    continue;
+                }
+                let sub = ty.0.trim_end_matches('*').to_string();
+                let Ok(fp) = self.builder.build_struct_gep(st, obj, idx as u32, "ff") else { continue };
+                let Ok(pv) = self.builder.build_load(pt, fp, "fv") else { continue };
+                let pv = pv.into_pointer_value();
+                let nn = self.ctx.append_basic_block(f, "fnn");
+                let nx = self.ctx.append_basic_block(f, "fnx");
+                let isnull = self.builder.build_is_null(pv, "fisn").unwrap();
+                self.builder.build_conditional_branch(isnull, nx, nn).unwrap();
+                self.builder.position_at_end(nn);
+                if ty.0.ends_with('*') {
+                    if let Some(sf) = self.树释放.get(&sub).copied() {
+                        self.builder.build_call(sf, &[pv.into()], "").unwrap();
+                    } else {
+                        let free = self.rt_free();
+                        self.builder.build_call(free, &[pv.into()], "").unwrap();
+                    }
+                } else if ty.0 == "str" {
+                    let sf = self.rt_str_free();
+                    self.builder.build_call(sf, &[pv.into()], "").unwrap();
+                } else if let Some(sf) = self.字段释放.get(&sub).copied() {
+                    self.builder.build_call(sf, &[pv.into()], "").unwrap();
+                } else if let Some(cf) = self.容器释放.get(&ty.0).copied() {
+                    self.builder.build_call(cf, &[pv.into()], "").unwrap();
+                } else {
+                    let free = self.rt_free();
+                    self.builder.build_call(free, &[pv.into()], "").unwrap();
+                }
+                self.builder.build_unconditional_branch(nx).unwrap();
+                self.builder.position_at_end(nx);
+            }
+            self.builder.build_return(None).unwrap();
+        }
+    }
+
+    fn 建容器释放(&mut self, p: &Program) {
+        let ctx = self.ctx;
+        let pt = ctx.ptr_type(AddressSpace::default());
+        let mut 集: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut 待: Vec<String> = Vec::new();
+        for f in &p.functions {
+            for l in &f.locals {
+                待.push(l.ty.0.clone());
+            }
+            if let Some(r) = &f.ret {
+                待.push(r.0.clone());
+            }
+        }
+        for st in &p.types {
+            for (_, ty) in &st.fields {
+                待.push(ty.0.clone());
+            }
+        }
+        while let Some(t) = 待.pop() {
+            if !Self::is_container_ty(&t) || !集.insert(t.clone()) {
+                continue;
+            }
+            if let Some(e) = Self::seq_elem_ty(&t) {
+                待.push(e);
+            }
+            if let Some(v) = Self::map_value_ty(&t) {
+                待.push(v);
+            }
+            if let Some(k) = Self::map_key_ty(&t) {
+                待.push(k);
+            }
+        }
+        for t in &集 {
+            let name = format!("#释放_{}", t);
+            if self.module.get_function(&name).is_some() {
+                continue;
+            }
+            let ft = ctx.void_type().fn_type(&[pt.into()], false);
+            let f = self.module.add_function(&name, ft, None);
+            self.容器释放.insert(t.clone(), f);
+        }
+        for t in 集 {
+            let Some(f) = self.容器释放.get(&t).copied() else { continue };
+            if f.get_first_basic_block().is_some() {
+                continue;
+            }
+            self.生成容器释放体(&t, f);
+        }
+    }
+
+    fn 生成容器释放体(&mut self, t: &str, f: FunctionValue<'ctx>) {
+        let ctx = self.ctx;
+        let bb = ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(bb);
+        let h = f.get_nth_param(0).unwrap().into_pointer_value();
+        let 空 = ctx.append_basic_block(f, "nul");
+        let 有 = ctx.append_basic_block(f, "go");
+        let 出 = ctx.append_basic_block(f, "ret");
+        let isnull = self.builder.build_is_null(h, "isn").unwrap();
+        self.builder.build_conditional_branch(isnull, 空, 有).unwrap();
+        self.builder.position_at_end(空);
+        self.builder.build_unconditional_branch(出).unwrap();
+        self.builder.position_at_end(有);
+        if t.starts_with("map(") {
+            let vt = Self::map_value_ty(t).unwrap_or_default();
+            let vstr = vt == "str";
+            let efree = if vstr { ctx.ptr_type(AddressSpace::default()).const_null().into() } else { self.子释放值(&vt) };
+            let _ = self.call_rt(
+                "prion_map_free",
+                &[self.pty(), self.ity(), self.pty()],
+                None,
+                &[h.into(), self.ci(if vstr { 1 } else { 0 }), efree],
+            );
+        } else {
+            self.生成序列释放体(t, f, h);
+        }
+        self.builder.build_unconditional_branch(出).unwrap();
+        self.builder.position_at_end(出);
+        self.builder.build_return(None).unwrap();
+    }
+
+    fn 生成序列释放体(&mut self, t: &str, f: FunctionValue<'ctx>, h: PointerValue<'ctx>) {
+        let ctx = self.ctx;
+        let pt = ctx.ptr_type(AddressSpace::default());
+        let i64t = ctx.i64_type();
+        let lt = self.列表型();
+        let lp = self.builder.build_struct_gep(lt, h, 0, "len").unwrap();
+        let len = self.builder.build_load(i64t, lp, "ln").unwrap().into_int_value();
+        let dp = self.builder.build_struct_gep(lt, h, 4, "dat").unwrap();
+        let data = self.builder.build_load(pt, dp, "dv").unwrap().into_pointer_value();
+        let ety = Self::seq_elem_ty(t).unwrap_or_default();
+        let 元宽 = if ety == "str" {
+            16
+        } else if self.type_fields.contains_key(&ety) {
+            self.聚合宽(&ety).unwrap_or(8)
+        } else {
+            8
+        };
+        if ety == "str" || self.字段释放.contains_key(&ety) || ety.ends_with('*') || self.容器释放.contains_key(&ety) {
+            let 入口 = self.builder.get_insert_block().unwrap();
+            let 头 = ctx.append_basic_block(f, "er.h");
+            let 体 = ctx.append_basic_block(f, "er.b");
+            let 出 = ctx.append_basic_block(f, "er.x");
+            self.builder.build_unconditional_branch(头).unwrap();
+            self.builder.position_at_end(头);
+            let phi = self.builder.build_phi(i64t, "ei").unwrap();
+            let i = phi.as_basic_value().into_int_value();
+            let more = self.builder.build_int_compare(IntPredicate::SLT, i, len, "more").unwrap();
+            self.builder.build_conditional_branch(more, 体, 出).unwrap();
+            self.builder.position_at_end(体);
+            let off = self.builder.build_int_mul(i, i64t.const_int(元宽 as u64, false), "eoff").unwrap();
+            let ep = unsafe { self.builder.build_gep(ctx.i8_type(), data, &[off], "ep") }.unwrap();
+            self.发射元素释放(&ety, ep);
+            let nxt = self.builder.build_int_add(i, i64t.const_int(1, false), "en").unwrap();
+            self.builder.build_unconditional_branch(头).unwrap();
+            let 零: BasicValueEnum<'ctx> = i64t.const_int(0, false).into();
+            let 下: BasicValueEnum<'ctx> = nxt.into();
+            phi.add_incoming(&[(&零, 入口), (&下, 体)]);
+            self.builder.position_at_end(出);
+        }
+        let free = self.rt_free();
+        self.builder.build_call(free, &[data.into()], "").unwrap();
+        self.builder.build_call(free, &[h.into()], "").unwrap();
+    }
+
+    fn 发射元素释放(&mut self, ety: &str, ep: PointerValue<'ctx>) {
+        let ctx = self.ctx;
+        let pt = ctx.ptr_type(AddressSpace::default());
+        if ety == "str" {
+            let s = self.builder.build_load(pt, ep, "es").unwrap().into_pointer_value();
+            let sf = self.rt_str_free();
+            self.builder.build_call(sf, &[s.into()], "").unwrap();
+            return;
+        }
+        if let Some(tf) = self.字段释放.get(ety).copied() {
+            self.builder.build_call(tf, &[ep.into()], "").unwrap();
+            return;
+        }
+        if let Some(cf) = self.容器释放.get(ety).copied() {
+            let pv = self.builder.build_load(pt, ep, "ec").unwrap().into_pointer_value();
+            self.builder.build_call(cf, &[pv.into()], "").unwrap();
+            return;
+        }
+        if let Some(sub) = ety.strip_suffix('*') {
+            let pv = self.builder.build_load(pt, ep, "eh").unwrap().into_pointer_value();
+            match self.树释放.get(sub).copied() {
+                Some(tf) => {
+                    self.builder.build_call(tf, &[pv.into()], "").unwrap();
+                }
+                None => {
+                    let free = self.rt_free();
+                    self.builder.build_call(free, &[pv.into()], "").unwrap();
+                }
+            }
+        }
+    }
+
+    fn 子释放值(&mut self, vt: &str) -> BasicValueEnum<'ctx> {
+        if let Some(sub) = vt.strip_suffix('*') {
+            if let Some(f) = self.树释放.get(sub).copied() {
+                return f.as_global_value().as_pointer_value().into();
+            }
+            return self.rt_free().as_global_value().as_pointer_value().into();
+        }
+        if let Some(f) = self.容器释放.get(vt).copied() {
+            return f.as_global_value().as_pointer_value().into();
+        }
+        self.ctx.ptr_type(AddressSpace::default()).const_null().into()
     }
 
     fn 释放局部(
@@ -1545,15 +1936,36 @@ impl<'ctx> Lower<'ctx> {
                 self.builder.build_call(free, &[p.into()], "").map_err(|e| e.to_string())?;
             }
         } else if ty.starts_with("map(") {
-            
-            let vstr = Self::map_value_ty(&ty).as_deref() == Some("str");
-            let fv = self.rt_map_free();
-            let _ = fv;
+            let vt = Self::map_value_ty(&ty).unwrap_or_default();
+            let vstr = vt == "str";
+            let 拥有元素 = f
+                .locals
+                .get(lid)
+                .and_then(|l| l.obj)
+                .map(|o| {
+                    self.owned.get(&o).map(|v| !v.is_empty()).unwrap_or(false)
+                        || self.值入列.contains(&o)
+                })
+                .unwrap_or(false);
+            let mut efree: BasicValueEnum<'ctx> =
+                self.ctx.ptr_type(AddressSpace::default()).const_null().into();
+            if !vstr && 拥有元素 && vt.ends_with('*') {
+                let base = vt.trim_end_matches('*');
+                if let Some(tf) = self.树释放.get(base).copied() {
+                    efree = tf.as_global_value().as_pointer_value().into();
+                } else {
+                    efree = self.rt_free().as_global_value().as_pointer_value().into();
+                }
+            } else if !vstr && 拥有元素 {
+                if let Some(hf) = self.句柄释放(&vt) {
+                    efree = hf.as_global_value().as_pointer_value().into();
+                }
+            }
             self.call_rt(
                 "prion_map_free",
-                &[self.pty(), self.ity()],
+                &[self.pty(), self.ity(), self.pty()],
                 None,
-                &[p.into(), self.ci(if vstr { 1 } else { 0 })],
+                &[p.into(), self.ci(if vstr { 1 } else { 0 }), efree],
             )?;
         } else {
             
@@ -1578,7 +1990,9 @@ impl<'ctx> Lower<'ctx> {
                 })
                 .unwrap_or(false);
             let 聚合元 = self.type_fields.contains_key(&ety);
-            if ety == "str" || ((聚合元 || ety.ends_with('*')) && 拥有元素) {
+            let 内联释 = if 聚合元 { self.字段释放.get(&ety).copied() } else { None };
+            let 指针释 = ety.strip_suffix('*').and_then(|b| self.树释放.get(b).copied());
+            if ety == "str" || 内联释.is_some() || ((聚合元 || ety.ends_with('*')) && 拥有元素) {
                 let lp = self
                     .builder
                     .build_struct_gep(t, p, 0, "llen")
@@ -1597,10 +2011,11 @@ impl<'ctx> Lower<'ctx> {
                 } else {
                     self.聚合宽(&ety).unwrap_or(8)
                 };
-                let 树释 = ety
-                    .strip_suffix('*')
-                    .and_then(|b| self.树释放.get(b).copied());
-                self.逐元素释放(dp2, len, ety == "str", 元宽, 树释)?;
+                if let Some(tf) = 内联释 {
+                    self.逐元素释放(dp2, len, false, 元宽, Some(tf), true)?;
+                } else {
+                    self.逐元素释放(dp2, len, ety == "str", 元宽, 指针释, false)?;
+                }
             }
             let free = self.rt_free();
             self.builder.build_call(free, &[dv.into()], "").map_err(|e| e.to_string())?;
@@ -1629,6 +2044,7 @@ impl<'ctx> Lower<'ctx> {
         串: bool,
         元宽: i64,
         树释: Option<FunctionValue<'ctx>>,
+        按址: bool,
     ) -> Result<(), String> {
         let fnv = self
             .builder
@@ -1661,11 +2077,14 @@ impl<'ctx> Lower<'ctx> {
         let 址 = unsafe { self.builder.build_gep(self.ctx.i8_type(), dv, &[偏], "ep") }
             .map_err(|e| e.to_string())?;
         let pt = self.ctx.ptr_type(AddressSpace::default());
-        let ep = self
-            .builder
-            .build_load(pt, 址, "ev")
-            .map_err(|e| e.to_string())?
-            .into_pointer_value();
+        let ep = if 按址 {
+            址
+        } else {
+            self.builder
+                .build_load(pt, 址, "ev")
+                .map_err(|e| e.to_string())?
+                .into_pointer_value()
+        };
         let free = if 串 { self.rt_str_free() } else { self.rt_free() };
         match 树释 {
             Some(tf) => {
@@ -1710,9 +2129,13 @@ impl<'ctx> Lower<'ctx> {
             return f;
         }
         let pt = self.ctx.ptr_type(AddressSpace::default());
-        let ps = [pt.into(), self.ctx.i64_type().into()];
+        let ps = [pt.into(), self.ctx.i64_type().into(), pt.into()];
         let fty = self.ctx.void_type().fn_type(&ps, false);
         self.module.add_function("prion_map_free", fty, None)
+    }
+
+    fn 句柄释放(&mut self, vt: &str) -> Option<FunctionValue<'ctx>> {
+        self.容器释放.get(vt).copied()
     }
 
     fn load_place(
@@ -1960,6 +2383,8 @@ impl<'ctx> Lower<'ctx> {
                 let v = if self.place_ty(f, lhs).0 == "str"
                     && !matches!(rhs, Rvalue::BinOp { .. })
                     && !matches!(rhs, Rvalue::Call { name, .. } if prion_ir::返回自有串(name))
+                    && !self.归属字段(f, lhs)
+                    && Self::深拷目的(f, lhs)
                 {
                     self.call_rt("prion_str_copy", &[self.str_ty()], Some(self.str_ty()), &[v])?
                 } else {
@@ -1988,6 +2413,7 @@ impl<'ctx> Lower<'ctx> {
                 let v = if self.place_ty(f, lhs).0 == "str"
                     && !matches!(rhs, Rvalue::BinOp { .. })
                     && !matches!(rhs, Rvalue::Call { name, .. } if prion_ir::返回自有串(name))
+                    && Self::深拷目的(f, lhs)
                 {
                     self.call_rt("prion_str_copy", &[self.str_ty()], Some(self.str_ty()), &[v])?
                 } else {
@@ -2010,6 +2436,8 @@ impl<'ctx> Lower<'ctx> {
                     self.print(f, allocas, args)?;
                 } else if let Some(v) = self.builtin(f, allocas, name, args)? {
                     let _ = v;
+                } else if self.extern_abis.contains_key(name) {
+                    self.call_extern(f, allocas, name, args)?;
                 } else {
                     let mut vals = Vec::new();
                     for a in args {
@@ -2168,6 +2596,23 @@ impl<'ctx> Lower<'ctx> {
     ) -> Result<(), String> {
         let mut in_vals = Vec::new();
         let mut in_ty = Vec::new();
+        for (_, id, rw) in &form.outs {
+            if !*rw {
+                continue;
+            }
+            let x = self.load_place(f, allocas, &Place::local(*id))?;
+            let want = self.field_ty(&self.local_ty(f, *id));
+            let x = match (x, want) {
+                (BasicValueEnum::IntValue(i), BasicTypeEnum::IntType(t))
+                    if i.get_type().get_bit_width() > t.get_bit_width() =>
+                {
+                    self.builder.build_int_truncate(i, t, "ai").map_err(|e| e.to_string())?.into()
+                }
+                _ => x,
+            };
+            in_ty.push(self.basic_ty_of(x));
+            in_vals.push(x);
+        }
         for (_, v) in &form.ins {
             let x = self.value(f, allocas, v)?;
             
@@ -2195,15 +2640,16 @@ impl<'ctx> Lower<'ctx> {
         let mps: Vec<BasicMetadataTypeEnum<'ctx>> = in_ty.iter().map(|t| (*t).into()).collect();
         let fty = self.fn_type(ret_ty, &mps, false)?;
         let mut cs: Vec<String> = Vec::new();
+        let mut tied: Vec<String> = Vec::new();
         for (i, (c, _, rw)) in form.outs.iter().enumerate() {
-            cs.push(format!(
-                "{}{}",
-                if *rw { "+" } else { "=" },
-                Self::llvm_constraint(c, &out_ty[i])
-            ));
+            cs.push(format!("={}", Self::llvm_constraint(c, &out_ty[i])));
+            if *rw {
+                tied.push(i.to_string());
+            }
         }
+        cs.extend(tied);
         for (k, (c, _)) in form.ins.iter().enumerate() {
-            cs.push(Self::llvm_constraint(c, &in_ty[k]));
+            cs.push(Self::llvm_constraint(c, &in_ty[form.outs.iter().filter(|(_, _, rw)| *rw).count() + k]));
         }
         for cl in &form.clobbers {
             cs.push(match cl.as_str() {
@@ -2342,6 +2788,9 @@ impl<'ctx> Lower<'ctx> {
                 }
                 if let Some(v) = self.builtin(f, allocas, name, args)? {
                     return Ok(v);
+                }
+                if self.extern_abis.contains_key(name) {
+                    return self.call_extern(f, allocas, name, args);
                 }
                 let mut vals = Vec::new();
                 for a in args {
@@ -2616,6 +3065,7 @@ impl<'ctx> Lower<'ctx> {
                 let mut vals = Vec::new();
                 for e in elems {
                     let v = self.value(f, allocas, e)?;
+                    let v = self.提升聚合(v, &et)?;
                     vals.push(self.to_slot(v)?);
                 }
                 let arr = self.stack_i64_arr(&vals)?;
@@ -2653,9 +3103,7 @@ impl<'ctx> Lower<'ctx> {
                             &[lv, iv],
                         );
                     }
-                    let 位 = self.builder
-                        .build_int_sub(iv.into_int_value(), self.ity().into_int_type().const_int(1, false), "idx")
-                        .map_err(|e| e.to_string())?;
+                    let 位 = 减一索引(&self.builder, self.ity().into_int_type(), iv.into_int_value())?;
                     let 数据 = match self.列表字段(lv.into_pointer_value(), 4)? {
                         BasicValueEnum::PointerValue(pp) => pp,
                         _ => return Err("list data pointer type is wrong".into()),
@@ -2685,9 +3133,7 @@ impl<'ctx> Lower<'ctx> {
                 }
                 
                 let raw = {
-                    let 位 = self.builder
-                        .build_int_sub(iv.into_int_value(), self.ity().into_int_type().const_int(1, false), "idx")
-                        .map_err(|e| e.to_string())?;
+                    let 位 = 减一索引(&self.builder, self.ity().into_int_type(), iv.into_int_value())?;
                     let 数据 = match self.列表字段(lv.into_pointer_value(), 4)? {
                         BasicValueEnum::PointerValue(pp) => pp,
                         _ => return Err("list data pointer type is wrong".into()),
@@ -2743,22 +3189,23 @@ impl<'ctx> Lower<'ctx> {
                                 .into()
                         }
                     };
-                    let vv = self.value(f, allocas, v)?;
+                    let raw = self.value(f, allocas, v)?;
+                    let vv = self.提升聚合(raw, &vt)?;
                     if vt == "str" {
                         let d = self.str_ref(vv)?;
                         self.call_rt(
                             "prion_map_put_s",
-                            &[self.pty(), self.ity(), self.pty(), self.ity()],
+                            &[self.pty(), self.ity(), self.pty(), self.ity(), self.ity()],
                             None,
-                            &[mv, kv, d.into(), self.ci(kty)],
+                            &[mv, kv, d.into(), self.ci(kty), self.ci(0)],
                         )?;
                     } else {
                         let slot = self.to_slot(vv)?;
                         self.call_rt(
                             "prion_map_put_n",
-                            &[self.pty(), self.ity(), self.ity(), self.ity(), self.ity()],
+                            &[self.pty(), self.ity(), self.ity(), self.ity(), self.ity(), self.pty()],
                             None,
-                            &[mv, kv, slot.into(), self.ci(kty), self.ci(esz)],
+                            &[mv, kv, slot.into(), self.ci(kty), self.ci(esz), self.ctx.ptr_type(AddressSpace::default()).const_null().into()],
                         )?;
                     }
                 }
@@ -3203,6 +3650,190 @@ impl<'ctx> Lower<'ctx> {
         Ok(self.module.add_function(name, fty, None))
     }
 
+    fn abi_slot_ty(
+        &self,
+        t: &Ty,
+        rep: &AbiRep,
+    ) -> Result<BasicTypeEnum<'ctx>, String> {
+        Ok(match rep {
+            AbiRep::Int { bits, .. } => {
+                let nz = std::num::NonZeroU32::new(*bits)
+                    .ok_or_else(|| "ABI integer width must be non-zero".to_string())?;
+                self.ctx
+                    .custom_width_int_type(nz)
+                    .map_err(|e| e.to_string())?
+                    .into()
+            }
+            AbiRep::Float(32) => self.ctx.f32_type().into(),
+            AbiRep::Float(_) => self.ctx.f64_type().into(),
+            AbiRep::Bool8 => self.ctx.i8_type().into(),
+            AbiRep::CStr | AbiRep::ByPtr => self.ctx.ptr_type(AddressSpace::default()).into(),
+            AbiRep::ByValue => self.ty(t),
+        })
+    }
+
+    fn conv_code(conv: &str) -> Option<u32> {
+        match conv {
+            "ccc" | "C" | "" => None,
+            "win64" | "Win64" => Some(78),
+            "fastcc" | "fast" => Some(8),
+            _ => None,
+        }
+    }
+
+    fn abi_int_cast(
+        &mut self,
+        iv: inkwell::values::IntValue<'ctx>,
+        bits: u32,
+        signed: bool,
+    ) -> Result<inkwell::values::IntValue<'ctx>, String> {
+        let src = iv.get_type().get_bit_width();
+        if src == bits {
+            return Ok(iv);
+        }
+        let t = self
+            .ctx
+            .custom_width_int_type(std::num::NonZeroU32::new(bits).unwrap())
+            .map_err(|e| e.to_string())?;
+        if src > bits {
+            self.builder
+                .build_int_truncate(iv, t, "abic")
+                .map_err(|e| e.to_string())
+        } else if signed {
+            self.builder
+                .build_int_s_extend(iv, t, "abic")
+                .map_err(|e| e.to_string())
+        } else {
+            self.builder
+                .build_int_z_extend(iv, t, "abic")
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn call_extern(
+        &mut self,
+        f: &Function,
+        allocas: &[Option<PointerValue<'ctx>>],
+        name: &str,
+        args: &[Value],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let ext = self
+            .extern_abis
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("the LLVM backend does not recognize external function {}", name))?;
+        let fv = *self
+            .funcs
+            .get(name)
+            .ok_or_else(|| format!("the LLVM backend does not recognize external function {}", name))?;
+        let mut av: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        for (k, a) in args.iter().enumerate() {
+            let v = self.value(f, allocas, a)?;
+            let rep = ext
+                .arg_reps
+                .get(k)
+                .cloned()
+                .unwrap_or(AbiRep::Int { bits: 64, signed: true });
+            let ty = ext.params.get(k).cloned().unwrap_or(Ty("int".into()));
+            let out: BasicValueEnum<'ctx> = match rep {
+                AbiRep::Int { bits, signed } => match v {
+                    BasicValueEnum::IntValue(i) => self.abi_int_cast(i, bits, signed)?.into(),
+                    _ => return Err(format!("ABI argument {} of {} must be an integer", k, name)),
+                },
+                AbiRep::Float(32) => match v {
+                    BasicValueEnum::FloatValue(x) => self
+                        .builder
+                        .build_float_cast(
+                            x,
+                            self.ctx.f32_type(),
+                            "abif",
+                        )
+                        .map_err(|e| e.to_string())?
+                        .into(),
+                    _ => return Err(format!("ABI argument {} of {} must be a float", k, name)),
+                },
+                AbiRep::Float(_) => v,
+                AbiRep::Bool8 => match v {
+                    BasicValueEnum::IntValue(i) => self
+                        .builder
+                        .build_int_truncate(i, self.ctx.i8_type(), "abib")
+                        .map_err(|e| e.to_string())?
+                        .into(),
+                    _ => return Err(format!("ABI argument {} of {} must be a bool", k, name)),
+                },
+                AbiRep::CStr => {
+                    let p = self.str_ref(v)?;
+                    self.call_rt(
+                        "prion_to_c_str",
+                        &[self.str_ty()],
+                        Some(self.pty()),
+                        &[p.into()],
+                    )?
+                }
+                AbiRep::ByValue => v,
+                AbiRep::ByPtr => match v {
+                    BasicValueEnum::PointerValue(p) => p.into(),
+                    _ => {
+                        let a = self.alloca(self.ty(&ty), "xarg")?;
+                        self.builder
+                            .build_store(a, v)
+                            .map_err(|e| e.to_string())?;
+                        a.into()
+                    }
+                },
+            };
+            av.push(out.into());
+        }
+        let c = self
+            .builder
+            .build_call(fv, &av, "xcall")
+            .map_err(|e| e.to_string())?;
+        let r = c.try_as_basic_value().basic().unwrap_or_else(|| self.ci(0));
+        match ext.ret_rep {
+            AbiRep::Int { bits, signed } => match r {
+                BasicValueEnum::IntValue(i) => Ok(self.abi_int_cast(i, 64, signed)?.into()),
+                _ => Err(format!("ABI return of {} must be an integer", name)),
+            },
+            AbiRep::Float(32) => match r {
+                BasicValueEnum::FloatValue(x) => Ok(self
+                    .builder
+                    .build_float_cast(
+                        x,
+                        self.ctx.f64_type(),
+                        "abir",
+                    )
+                    .map_err(|e| e.to_string())?
+                    .into()),
+                _ => Err(format!("ABI return of {} must be a float", name)),
+            },
+            AbiRep::Float(_) => Ok(r),
+            AbiRep::Bool8 => match r {
+                BasicValueEnum::IntValue(i) => Ok(self
+                    .builder
+                    .build_int_z_extend(i, self.ctx.i64_type(), "abir")
+                    .map_err(|e| e.to_string())?
+                    .into()),
+                _ => Err(format!("ABI return of {} must be a bool", name)),
+            },
+            AbiRep::CStr => match r {
+                BasicValueEnum::PointerValue(p) => {
+                    let addr = self
+                        .builder
+                        .build_ptr_to_int(p, self.ctx.i64_type(), "caddr")
+                        .map_err(|e| e.to_string())?;
+                    self.call_rt(
+                        "prion_from_c_str",
+                        &[self.ity()],
+                        Some(self.str_ty()),
+                        &[addr.into()],
+                    )
+                }
+                _ => Err(format!("ABI return of {} must be a pointer", name)),
+            },
+            AbiRep::ByValue | AbiRep::ByPtr => Ok(r),
+        }
+    }
+
     fn call(
         &mut self,
         _f: &Function,
@@ -3226,6 +3857,9 @@ impl<'ctx> Lower<'ctx> {
             return self.call_rt(name, &[self.ity(), self.pty(), self.ity()], Some(self.ity()), &[fp, ctx, n]);
         }
         if matches!(name, "prion_join" | "join") {
+            if matches!(args.first(), Some(BasicValueEnum::PointerValue(_))) {
+                return self.call_rt("prion_join_all", &[self.pty()], Some(self.pty()), args);
+            }
             return self.call_rt("prion_join", &[self.ity()], Some(self.ity()), args);
         }
         if name == "prion_join_all" {
@@ -3392,6 +4026,101 @@ impl<'ctx> Lower<'ctx> {
     }
 
     
+    fn concat_展开(
+        &mut self,
+        vals: &[BasicValueEnum<'ctx>],
+        args: &[Value],
+    ) -> Result<BasicValueEnum<'ctx>, String> {
+        let i64t = self.ctx.i64_type();
+        let zero = i64t.const_zero();
+        let mut segs: Vec<(PointerValue<'ctx>, inkwell::values::IntValue<'ctx>)> = Vec::new();
+        let mut total = i64t.const_int(1, false);
+        for v in vals {
+            let p = self.str_p(*v)?;
+            let l = self.str_n(*v)?;
+            let nz = self
+                .builder
+                .build_select(self.builder.build_is_null(p, "pn").map_err(|e| e.to_string())?, zero, l, "nz")
+                .map_err(|e| e.to_string())?
+                .into_int_value();
+            total = self.builder.build_int_add(total, nz, "tot").map_err(|e| e.to_string())?;
+            segs.push((p, nz));
+        }
+        let buf = self
+            .call_rt("prion_str_alloc", &[self.ity()], Some(self.pty()), &[total.into()])?
+            .into_pointer_value();
+        let mut dst = buf;
+        for (p, nz) in segs {
+            let cur = self
+                .builder
+                .get_insert_block()
+                .ok_or_else(|| "concat is not inside a basic block".to_string())?;
+            let fv = cur.get_parent().ok_or_else(|| "concat is not inside a function".to_string())?;
+            let b_copy = self.ctx.append_basic_block(fv, "kcopy");
+            let b_next = self.ctx.append_basic_block(fv, "knext");
+            let has = self
+                .builder
+                .build_int_compare(IntPredicate::SGT, nz, zero, "hat")
+                .map_err(|e| e.to_string())?;
+            self.builder
+                .build_conditional_branch(has, b_copy, b_next)
+                .map_err(|e| e.to_string())?;
+            self.builder.position_at_end(b_copy);
+            self.call_rt(
+                "memcpy",
+                &[self.pty(), self.pty(), self.ity()],
+                None,
+                &[dst.into(), p.into(), nz.into()],
+            )?;
+            let moved = unsafe { self.builder.build_gep(self.ctx.i8_type(), dst, &[nz], "kd") }
+                .map_err(|e| e.to_string())?;
+            self.builder.build_unconditional_branch(b_next).map_err(|e| e.to_string())?;
+            self.builder.position_at_end(b_next);
+            let ph = self.builder.build_phi(self.pty(), "kp").map_err(|e| e.to_string())?;
+            ph.add_incoming(&[(&dst, cur), (&moved, b_copy)]);
+            dst = ph.as_basic_value().into_pointer_value();
+        }
+        self.builder
+            .build_store(dst, self.ctx.i8_type().const_zero())
+            .map_err(|e| e.to_string())?;
+        let blen = self
+            .builder
+            .build_int_sub(total, i64t.const_int(1, false), "blen")
+            .map_err(|e| e.to_string())?;
+        let mut chars = u64::MAX;
+        if args.iter().all(|x| matches!(x, Value::Str(_))) {
+            let n: usize = args
+                .iter()
+                .map(|x| match x {
+                    Value::Str(t) => t.chars().count(),
+                    _ => 0,
+                })
+                .sum();
+            chars = n as u64;
+        }
+        if let Some(g) = self.module.get_global("prion_cv_s") {
+            self.builder
+                .build_store(g.as_pointer_value(), buf)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(g) = self.module.get_global("prion_cv_total") {
+            self.builder
+                .build_store(g.as_pointer_value(), i64t.const_int(chars, true))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(g) = self.module.get_global("prion_cv_n") {
+            self.builder
+                .build_store(g.as_pointer_value(), i64t.const_zero())
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(g) = self.module.get_global("prion_cv_off") {
+            self.builder
+                .build_store(g.as_pointer_value(), i64t.const_zero())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(self.mk_str(buf.into(), blen))
+    }
+
     fn builtin(
         &mut self,
         f: &Function,
@@ -3500,6 +4229,7 @@ impl<'ctx> Lower<'ctx> {
                         }
                     }
                 }
+                a1 = self.提升聚合(a1, &elem)?;
                 if elem == "str" {
                     let d = self.str_ref(a1)?;
                     return Ok(Some(self.call_rt(
@@ -3552,6 +4282,7 @@ impl<'ctx> Lower<'ctx> {
             }
             "insert" => {
                 let a2 = *vals.get(2).ok_or_else(|| "insert requires 3 arguments".to_string())?;
+                let a2 = self.提升聚合(a2, &elem)?;
                 if elem == "str" {
                     let d = self.str_ref(a2)?;
                     return Ok(Some(self.call_rt(
@@ -3664,25 +4395,53 @@ impl<'ctx> Lower<'ctx> {
             }
             "put" => {
                 let vt = Self::map_value_ty(&t0).unwrap_or_else(|| "int".into());
-                let a2 = *vals.get(2).ok_or_else(|| "put requires 3 arguments".to_string())?;
+                let a2 = self.提升聚合(
+                    *vals.get(2).ok_or_else(|| "put requires 3 arguments".to_string())?,
+                    &vt,
+                )?;
                 let k = self.key_ll(vals[1])?;
                 let kty = Self::map_kty(&t0);
+                let 拥有 = match args.first() {
+                    Some(Value::Local(lid)) => f
+                        .locals
+                        .get(*lid)
+                        .and_then(|l| l.obj)
+                        .map(|o| {
+                            self.owned.get(&o).map(|v| !v.is_empty()).unwrap_or(false)
+                                || self.值入列.contains(&o)
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                };
                 if vt == "str" {
                     let d = self.str_ref(a2)?;
                     self.call_rt(
                         "prion_map_put_s",
-                        &[self.pty(), self.ity(), self.pty(), self.ity()],
+                        &[self.pty(), self.ity(), self.pty(), self.ity(), self.ity()],
                         None,
-                        &[vals[0], k, d.into(), self.ci(kty)],
+                        &[vals[0], k, d.into(), self.ci(kty), self.ci(1)],
                     )?;
                 } else {
                     let slot = self.to_slot(a2)?;
                     let (esz, _) = Self::elem_esz_sgn(&vt);
+                    let mut efree: BasicValueEnum<'ctx> = self.ctx.ptr_type(AddressSpace::default()).const_null().into();
+                    if 拥有 && vt.ends_with('*') {
+                        let base = vt.trim_end_matches('*');
+                        if let Some(tf) = self.树释放.get(base).copied() {
+                            efree = tf.as_global_value().as_pointer_value().into();
+                        } else {
+                            efree = self.rt_free().as_global_value().as_pointer_value().into();
+                        }
+                    } else if 拥有 {
+                        if let Some(hf) = self.句柄释放(&vt) {
+                            efree = hf.as_global_value().as_pointer_value().into();
+                        }
+                    }
                     self.call_rt(
                         "prion_map_put_n",
-                        &[self.pty(), self.ity(), self.ity(), self.ity(), self.ity()],
+                        &[self.pty(), self.ity(), self.ity(), self.ity(), self.ity(), self.pty()],
                         None,
-                        &[vals[0], k, slot.into(), self.ci(kty), self.ci(esz)],
+                        &[vals[0], k, slot.into(), self.ci(kty), self.ci(esz), efree],
                     )?;
                 }
                 self.ci(0)
@@ -3753,6 +4512,9 @@ impl<'ctx> Lower<'ctx> {
             "code" => self.call_rt("prion_char_code", &[self.str_ty()], Some(self.ity()), &vals)?,
             "char" => self.call_rt("prion_code_char", &[self.ity()], Some(self.str_ty()), &vals)?,
             "concat" => {
+                if vals.len() <= 8 {
+                    return Ok(Some(self.concat_展开(&vals, args)?));
+                }
                 let n = vals.len();
                 let at = self.pstr_ty().array_type(n.max(1) as u32);
                 let a = self.alloca(at, "csegs").map_err(|e| e.to_string())?;

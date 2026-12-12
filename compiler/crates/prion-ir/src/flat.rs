@@ -218,6 +218,7 @@ pub struct Flat {
 
 struct 转中<'a> {
     f: &'a Function,
+    owned_fields: &'a std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     
     定义: Vec<Option<InstId>>,
     
@@ -256,6 +257,20 @@ impl 转中<'_> {
         let i = (self.strings.len() - 1) as u32;
         self.名池.insert(s.to_string(), i);
         i
+    }
+
+    fn 归属字段(&self, lhs: &crate::Place) -> bool {
+        if lhs.proj.len() != 1 {
+            return false;
+        }
+        let crate::Proj::Field(n) = &lhs.proj[0] else { return false };
+        let base = self
+            .f
+            .locals
+            .get(lhs.base)
+            .map(|l| l.ty.0.trim_end_matches('*').to_string())
+            .unwrap_or_default();
+        self.owned_fields.get(&base).map(|s| s.contains(n)).unwrap_or(false)
     }
 
     
@@ -488,7 +503,7 @@ impl 转中<'_> {
 }
 
 
-fn 转函数(f: &Function) -> FlatFn {
+fn 转函数<'a>(f: &'a Function, owned_fields: &'a std::collections::BTreeMap<String, std::collections::BTreeSet<String>>) -> FlatFn {
     
     let n = f.locals.len();
     let mut 定义数 = vec![0usize; n];
@@ -524,6 +539,7 @@ fn 转函数(f: &Function) -> FlatFn {
     }
     let mut t = 转中 {
         f,
+        owned_fields,
         定义: Vec::new(),
         多变,
         块参: Vec::new(),
@@ -632,8 +648,14 @@ fn 转语句(t: &mut 转中, st: &Stmt) {
             };
             let nb = 裸.map(|u| u as u32 + 1).unwrap_or(0);
             
+            let 主 = if lhs.proj.is_empty() {
+                t.f.locals.get(lhs.base).and_then(|l| l.obj).is_some()
+            } else {
+                !t.归属字段(lhs)
+            };
             let nc: u32 = if matches!(rhs, Rvalue::BinOp { .. })
                 || matches!(rhs, Rvalue::Call { name, .. } if crate::返回自有串(name))
+                || !主
             {
                 0
             } else {
@@ -706,8 +728,10 @@ fn 转语句(t: &mut 转中, st: &Stmt) {
             }
         }
         Stmt::AssignRelease { lhs, rhs } if lhs.proj.is_empty() => {
+            let 主 = t.f.locals.get(lhs.base).and_then(|l| l.obj).is_some();
             let nc: u32 = if matches!(rhs, Rvalue::BinOp { .. })
                 || matches!(rhs, Rvalue::Call { name, .. } if crate::返回自有串(name))
+                || !主
             {
                 0
             } else {
@@ -751,6 +775,7 @@ fn 转语句(t: &mut 转中, st: &Stmt) {
             if 内ty == "str" {
                 let nc: u32 = if matches!(rhs, Rvalue::BinOp { .. })
                     || matches!(rhs, Rvalue::Call { name, .. } if crate::返回自有串(name))
+                    || t.归属字段(lhs)
                 {
                     0
                 } else {
@@ -943,7 +968,7 @@ fn 值串(v: &Value, s: &mut String) {
 pub fn from_program(p: &Program) -> Flat {
     let mut out = Flat::default();
     for f in &p.functions {
-        out.fns.push(转函数(f));
+        out.fns.push(转函数(f, &p.owned_fields));
     }
     out
 }

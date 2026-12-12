@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use prion_ir::{
-    AsmForm, BinOp, Block, BlockId, ExternFn, Exit, Function, Local, LocalId, MapKey, Place, Proj,
+    AbiDef, AbiRep, AsmForm, BinOp, Block, BlockId, ExternFn, Exit, Function, Local, LocalId, MapKey, Place, Proj,
     Program, Rvalue, Stmt, StructType, Succ, Ty, Value, Variant,
 };
 
@@ -65,6 +65,10 @@ thread_local! {
     #[allow(non_upper_case_globals)]
     static 类型代换表: std::cell::RefCell<Option<(Vec<String>, Vec<String>)>> =
         const { std::cell::RefCell::new(None) };
+    
+    #[allow(non_upper_case_globals)]
+    static ABI表: std::cell::RefCell<BTreeMap<String, AbiDef>> =
+        std::cell::RefCell::new(BTreeMap::new());
 }
 
 
@@ -73,6 +77,118 @@ fn 常量名显示(段: &[Token]) -> String {
         Some(Token::Str(n)) | Some(Token::Ident(n)) => n.to_string(),
         _ => "?".to_string(),
     }
+}
+
+
+fn 解析abi表示(t: &Token) -> Option<AbiRep> {
+    match t {
+        Token::Kw(k) => match *k {
+            "int_8" => Some(AbiRep::Int { bits: 8, signed: true }),
+            "uint_8" => Some(AbiRep::Int { bits: 8, signed: false }),
+            "int_16" => Some(AbiRep::Int { bits: 16, signed: true }),
+            "uint_16" => Some(AbiRep::Int { bits: 16, signed: false }),
+            "int_32" => Some(AbiRep::Int { bits: 32, signed: true }),
+            "uint_32" => Some(AbiRep::Int { bits: 32, signed: false }),
+            "int_64" => Some(AbiRep::Int { bits: 64, signed: true }),
+            "uint_64" => Some(AbiRep::Int { bits: 64, signed: false }),
+            _ => None,
+        },
+        Token::Ident(w) | Token::Str(w) => match w.as_ref() {
+            "float_32" => Some(AbiRep::Float(32)),
+            "float_64" => Some(AbiRep::Float(64)),
+            "bool_8" => Some(AbiRep::Bool8),
+            "c_str" => Some(AbiRep::CStr),
+            "by_value" => Some(AbiRep::ByValue),
+            "by_ptr" => Some(AbiRep::ByPtr),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+
+fn 收集abi(ast: &AstProgram) -> Result<Vec<AbiDef>, BuildError> {
+    let mut out: Vec<AbiDef> = Vec::new();
+    for b in &ast.blocks {
+        for st in &b.stmts {
+            let AstStmt::Struct { kind, head, body, line, .. } = st else { continue };
+            if *kind != prion_parser::StructKind::Abi {
+                continue;
+            }
+            let name = match head.get(2) {
+                Some(Token::Ident(n)) | Some(Token::Str(n)) => n.to_string(),
+                _ => {
+                    return Err(BuildError {
+                        message: "an ABI definition needs a name: `add abi C:`".into(),
+                        code: prion_error::Code::E301,
+                        line: *line,
+                        file: b.file.clone(),
+                    })
+                }
+            };
+            if out.iter().any(|a| a.name == name) {
+                return Err(BuildError {
+                    message: format!("ABI \"{}\" is defined twice - ABI names are unique across the whole program", name),
+                    code: prion_error::Code::E201,
+                    line: *line,
+                    file: b.file.clone(),
+                });
+            }
+            let mut conv = "ccc".to_string();
+            let mut rules: BTreeMap<String, AbiRep> = BTreeMap::new();
+            for s in body {
+                let AstStmt::Line { line: l2, kind, .. } = s else {
+                    return Err(BuildError {
+                        message: "an ABI body only accepts `name = representation` lines".into(),
+                        code: prion_error::Code::E301,
+                        line: *line,
+                        file: b.file.clone(),
+                    });
+                };
+                let 段 = kind.tokens();
+                if matches!(段.first(), Some(Token::Ident(w)) if w == "conv") {
+                    let v = match 段.get(2) {
+                        Some(Token::Ident(n)) | Some(Token::Str(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if !matches!(段.get(1), Some(Token::Sym("="))) || v.is_empty() {
+                        return Err(BuildError {
+                            message: "the calling convention is written `conv = ccc`".into(),
+                            code: prion_error::Code::E301,
+                            line: *l2,
+                            file: b.file.clone(),
+                        });
+                    }
+                    conv = v;
+                    continue;
+                }
+                let 左 = match 段.first() {
+                    Some(Token::Kw(k)) => (*k).to_string(),
+                    Some(Token::Ident(n)) | Some(Token::Str(n)) => n.to_string(),
+                    _ => String::new(),
+                };
+                let 右 = 段.get(2).and_then(解析abi表示);
+                if 左.is_empty() || !matches!(段.get(1), Some(Token::Sym("="))) || 右.is_none() {
+                    return Err(BuildError {
+                        message: "a rule is written `PrionType = representation`, e.g. `int = int_32` or `str = c_str`".into(),
+                        code: prion_error::Code::E301,
+                        line: *l2,
+                        file: b.file.clone(),
+                    });
+                }
+                if rules.insert(左.clone(), 右.unwrap()).is_some() {
+                    return Err(BuildError {
+                        message: format!("type \"{}\" already has a rule in ABI \"{}\"", 左, name),
+                        code: prion_error::Code::E201,
+                        line: *l2,
+                        file: b.file.clone(),
+                    });
+                }
+            }
+            out.push(AbiDef { name, conv, rules });
+        }
+    }
+    Ok(out)
 }
 
 
@@ -332,91 +448,111 @@ fn 语句读(s: &Stmt, out: &mut BTreeSet<LocalId>) {
 
 
 fn 临时直通(f: &mut Function) {
-    let mut 读次: BTreeMap<LocalId, usize> = BTreeMap::new();
-    for b in f.blocks.iter() {
-        for s in b.stmts.iter() {
-            let mut 用 = BTreeSet::new();
-            语句读(s, &mut 用);
-            for l in 用 {
-                *读次.entry(l).or_insert(0) += 1;
-            }
-        }
-        if let Exit::Return(Some(Value::Local(l))) = &b.exit {
-            *读次.entry(*l).or_insert(0) += 1;
-        }
-    }
-    for b in f.blocks.iter_mut() {
-        let 句数 = b.stmts.len();
-        let mut 并: BTreeMap<usize, Option<Stmt>> = BTreeMap::new();
-        let mut i = 0;
-        while i + 1 < 句数 {
-            if 并.contains_key(&i) {
-                i += 1;
-                continue;
-            }
-            let (tmp, 右) = match &b.stmts[i] {
-                Stmt::Assign { lhs, rhs }
-                    if lhs.proj.is_empty()
-                        && matches!(rhs, Rvalue::Call { .. } | Rvalue::BinOp { .. }) =>
-                {
-                    (lhs.base, rhs.clone())
+    loop {
+        let mut 改 = false;
+        let mut 读次: BTreeMap<LocalId, usize> = BTreeMap::new();
+        for b in f.blocks.iter() {
+            for s in b.stmts.iter() {
+                let mut 用 = BTreeSet::new();
+                语句读(s, &mut 用);
+                for l in 用 {
+                    *读次.entry(l).or_insert(0) += 1;
                 }
-                _ => {
+            }
+            if let Exit::Return(Some(Value::Local(l))) = &b.exit {
+                *读次.entry(*l).or_insert(0) += 1;
+            }
+        }
+        for b in f.blocks.iter_mut() {
+            let 句数 = b.stmts.len();
+            let mut 并: BTreeMap<usize, Option<Stmt>> = BTreeMap::new();
+            let mut i = 0;
+            while i + 1 < 句数 {
+                if 并.contains_key(&i) {
                     i += 1;
                     continue;
                 }
-            };
-            let 合 = match f.locals.get(tmp) {
-                Some(l) => l.name.is_none() && l.ty.0 == "str",
-                None => false,
-            };
-            if !合 || 读次.get(&tmp).copied().unwrap_or(0) != 1 {
-                i += 1;
-                continue;
-            }
-            let dst = match &b.stmts[i + 1] {
-                Stmt::Assign { lhs, rhs } if lhs.proj.is_empty() => match rhs {
-                    Rvalue::Use(p) if p.proj.is_empty() && p.base == tmp => lhs.base,
-                    Rvalue::Const(Value::Local(u)) if *u == tmp => lhs.base,
+                let (tmp, 右) = match &b.stmts[i] {
+                    Stmt::Assign { lhs, rhs }
+                        if lhs.proj.is_empty()
+                            && matches!(rhs, Rvalue::Call { .. } | Rvalue::BinOp { .. }) =>
+                    {
+                        (lhs.base, rhs.clone())
+                    }
                     _ => {
                         i += 1;
                         continue;
                     }
-                },
-                _ => {
+                };
+                let 合 = match f.locals.get(tmp) {
+                    Some(l) => l.name.is_none() && l.ty.0 == "str",
+                    None => false,
+                };
+                if !合 || 读次.get(&tmp).copied().unwrap_or(0) != 1 {
                     i += 1;
                     continue;
                 }
-            };
-            if dst == tmp {
-                i += 1;
+                let (dst, 释放) = match &b.stmts[i + 1] {
+                    Stmt::Assign { lhs, rhs } if lhs.proj.is_empty() => match rhs {
+                        Rvalue::Use(p) if p.proj.is_empty() && p.base == tmp => (lhs.base, false),
+                        Rvalue::Const(Value::Local(u)) if *u == tmp => (lhs.base, false),
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    },
+                    Stmt::AssignRelease { lhs, rhs } if lhs.proj.is_empty() => match rhs {
+                        Rvalue::Use(p) if p.proj.is_empty() && p.base == tmp => (lhs.base, true),
+                        Rvalue::Const(Value::Local(u)) if *u == tmp => (lhs.base, true),
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    },
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                if dst == tmp {
+                    i += 1;
+                    continue;
+                }
+                let 合成 = if 释放 {
+                    Stmt::AssignRelease { lhs: Place::local(dst), rhs: 右 }
+                } else {
+                    Stmt::Assign { lhs: Place::local(dst), rhs: 右 }
+                };
+                并.insert(i, Some(合成));
+                并.insert(i + 1, None);
+                i += 2;
+            }
+            if 并.is_empty() {
                 continue;
             }
-            并.insert(i, Some(Stmt::Assign { lhs: Place::local(dst), rhs: 右 }));
-            并.insert(i + 1, None);
-            i += 2;
-        }
-        if 并.is_empty() {
-            continue;
-        }
-        let mut 留: Vec<Stmt> = Vec::with_capacity(句数);
-        let mut 标: Vec<Span> = Vec::with_capacity(句数);
-        for (i, s) in b.stmts.iter().enumerate() {
-            let sp = b.spans.get(i).copied().unwrap_or_default();
-            match 并.get(&i) {
-                Some(None) => {}
-                Some(Some(x)) => {
-                    留.push(x.clone());
-                    标.push(sp);
-                }
-                None => {
-                    留.push(s.clone());
-                    标.push(sp);
+            改 = true;
+            let mut 留: Vec<Stmt> = Vec::with_capacity(句数);
+            let mut 标: Vec<Span> = Vec::with_capacity(句数);
+            for (i, s) in b.stmts.iter().enumerate() {
+                let sp = b.spans.get(i).copied().unwrap_or_default();
+                match 并.get(&i) {
+                    Some(None) => {}
+                    Some(Some(x)) => {
+                        留.push(x.clone());
+                        标.push(sp);
+                    }
+                    None => {
+                        留.push(s.clone());
+                        标.push(sp);
+                    }
                 }
             }
+            b.stmts = 留;
+            b.spans = 标;
         }
-        b.stmts = 留;
-        b.spans = 标;
+        if !改 {
+            break;
+        }
     }
 }
 
@@ -888,6 +1024,14 @@ fn token容器载荷(t: &str) -> Option<String> {
     Some(rest.strip_suffix(')').unwrap_or("int").trim().to_string())
 }
 
+fn 容器元素型(t: &str) -> Option<String> {
+    let inner = t.split_once('(')?.1.strip_suffix(')')?.trim();
+    if t.starts_with("map(") {
+        return Some(inner.rsplit(',').next()?.trim().to_string());
+    }
+    Some(inner.to_string())
+}
+
 fn container_ty_at_raw(段: &[Token], i: usize) -> Option<String> {
     let name = match 段.get(i)? {
         Token::Kw(k) => (*k).to_string(),
@@ -919,6 +1063,9 @@ fn container_ty_at_raw(段: &[Token], i: usize) -> Option<String> {
     let arg_name = |ts: &[Token]| -> Option<String> {
         if matches!(ts.first(), Some(Token::Kw("fn"))) && matches!(ts.get(1), Some(Token::Sym("("))) {
             return parse_type_ref(ts, 0).ok().map(|(t, _, _)| t.0);
+        }
+        if let Some(c) = container_ty_at_raw(ts, 0) {
+            return Some(c);
         }
         let base = match ts.first()? {
             Token::Kw(t) => (*t).to_string(),
@@ -1330,7 +1477,6 @@ impl Builder {
         while matches!(t.get(*i), Some(Token::Sym("."))) {
             let field = match t.get(*i + 1) {
                 Some(Token::Ident(f)) | Some(Token::Str(f)) => f.to_string(),
-                
                 Some(Token::Int(n)) if *n >= 1 => n.to_string(),
                 _ => return err("field access must be followed by a field name"),
             };
@@ -1387,7 +1533,11 @@ impl Builder {
         _caller_is_fn: bool,
     ) -> Result<Vec<Value>, BuildError> {
         let mut out = Vec::new();
-        for (vn, _ty) in &sig.hidden {
+        let hidden = fn_used表.with(|g| g.borrow().get(call_key).cloned()).unwrap_or_default();
+        if std::env::var("PRION_DBG_SLOTS").as_deref() == Ok("1") {
+            eprintln!("call key={} n={}", call_key, hidden.len());
+        }
+        for (vn, _ty) in &hidden {
             let mut it = call_key.splitn(3, '|');
             let _m = it.next().unwrap_or("");
             let blk = it.next().unwrap_or("");
@@ -1493,6 +1643,9 @@ impl Builder {
     fn 容器实参深拷(&mut self, vals: &mut Vec<Value>, sig: &FnSig) -> Vec<usize> {
         let mut dc_tmps: Vec<usize> = Vec::new();
         if sig.is_outs {
+            return dc_tmps;
+        }
+        if std::env::var("PRION_NO_DC").as_deref() == Ok("1") {
             return dc_tmps;
         }
         for (k, v) in vals.iter_mut().enumerate() {
@@ -2228,7 +2381,8 @@ Ok(v) => v,
                 vals.extend(self.槽实参(&sig, &key, caller_is_fn)?);
             }
             let tmp = self.temp(sig.ret.clone());
-            self.emit(Stmt::Assign { lhs: Place::local(tmp), rhs: Rvalue::Call { name: key, args: vals } });
+            let call_name = if sig.is_outs { name.to_string() } else { key };
+            self.emit(Stmt::Assign { lhs: Place::local(tmp), rhs: Rvalue::Call { name: call_name, args: vals } });
             return Ok(Value::Local(tmp));
         }
         let key = format!("{}|{}|{}", self.module, self.block, name);
@@ -2305,7 +2459,8 @@ Ok(v) => v,
             vals.extend(self.槽实参(&sig, &key, caller_is_fn)?);
         }
         let tmp = self.temp(sig.ret.clone());
-        self.emit(Stmt::Assign { lhs: Place::local(tmp), rhs: Rvalue::Call { name: key, args: vals } });
+        let call_name = if sig.is_outs { name.to_string() } else { key };
+        self.emit(Stmt::Assign { lhs: Place::local(tmp), rhs: Rvalue::Call { name: call_name, args: vals } });
         Ok(Value::Local(tmp))
     }
 
@@ -2358,6 +2513,16 @@ Ok(v) => v,
         } else if name == "slice" {
             match vals.first() {
                 Some(Value::Local(id)) => self.f.locals.get(*id).map(|l| l.ty.0.clone()).unwrap_or_else(|| "int".into()),
+                _ => "int".into(),
+            }
+        } else if matches!(name.as_str(), "pop" | "remove") {
+            match vals.first() {
+                Some(Value::Local(id)) => self
+                    .f
+                    .locals
+                    .get(*id)
+                    .and_then(|l| 容器元素型(&l.ty.0))
+                    .unwrap_or_else(|| "int".into()),
                 _ => "int".into(),
             }
         } else {
@@ -3680,9 +3845,29 @@ Ok(v) => v,
                 if pending.is_some() {
                     let _ = self.lit_ty.take();
                 }
-                let tmp_ty = pending.unwrap_or_else(|| builtin_ret_ty(&name));
+                let mut call_name = name.clone();
+                let mut join_all: Option<String> = None;
+                if name == "join" {
+                    call_name = "prion_join".into();
+                    let 内 = match vals.first() {
+                        Some(Value::Local(id)) => self
+                            .f
+                            .locals
+                            .get(*id)
+                            .and_then(|l| token容器载荷(&l.ty.0)),
+                        _ => None,
+                    };
+                    if let Some(内) = 内 {
+                        call_name = "prion_join_all".into();
+                        join_all = Some(内);
+                    }
+                }
+                let tmp_ty = pending.unwrap_or_else(|| match &join_all {
+                    Some(内) => Ty(format!("list({})", 内)),
+                    None => builtin_ret_ty(&name),
+                });
                 let tmp = self.temp(tmp_ty);
-                self.emit(Stmt::Assign { lhs: Place::local(tmp), rhs: Rvalue::Call { name, args: vals } });
+                self.emit(Stmt::Assign { lhs: Place::local(tmp), rhs: Rvalue::Call { name: call_name, args: vals } });
                 Ok(Value::Local(tmp))
             }
             
@@ -3782,21 +3967,19 @@ Ok(v) => v,
                 *i += 2;
                 
                 
-                let id = match self.names.get(&name) {
-                    Some(id) => *id,
-                    None => {
-                        if let Some(&pid) = self.exposed.get(&name) {
-                            let pty = self.f.locals.get(pid).map(|l| l.ty.0.clone()).unwrap_or_default();
-                            let vty = Ty(pty.trim_end_matches('*').to_string());
-                            let tmp = self.temp(vty.clone());
-                            self.emit(Stmt::Assign {
-                                lhs: Place::local(tmp),
-                                rhs: Rvalue::Use(Place { base: pid, proj: vec![Proj::Deref] }),
-                            });
-                            tmp
-                        } else {
-                            return err(format!("val \"{}\" has not been defined", name));
-                        }
+                let id = if let Some(&pid) = self.exposed.get(&name) {
+                    let pty = self.f.locals.get(pid).map(|l| l.ty.0.clone()).unwrap_or_default();
+                    let vty = Ty(pty.trim_end_matches('*').to_string());
+                    let tmp = self.temp(vty.clone());
+                    self.emit(Stmt::Assign {
+                        lhs: Place::local(tmp),
+                        rhs: Rvalue::Use(Place { base: pid, proj: vec![Proj::Deref] }),
+                    });
+                    tmp
+                } else {
+                    match self.names.get(&name) {
+                        Some(id) => *id,
+                        None => return err(format!("val \"{}\" has not been defined", name)),
                     }
                 };
                 
@@ -4159,7 +4342,7 @@ Ok(v) => v,
                 }
                 
                 if matches!(t.get(*i + 1), Some(Token::Sym("("))) && !self.sum_variants.contains_key(n.as_ref()) {
-                    let key = format!("{}|{}", self.block, n);
+                    let key = format!("{}|{}|{}", self.module, self.block, n);
                     let outs_sig = self
                         .fns
                         .get(&key)
@@ -4608,24 +4791,71 @@ Ok(v) => v,
         
         if matches!(kind, prion_parser::LineKind::AddOutsFn(_))
         {
-            let name = match 段.get(3) {
+            if !matches!(段.get(2), Some(Token::Sym("("))) {
+                return err("external declarations require an ABI: define it with `add abi C:` then write `add outs(C) fn ...`");
+            }
+            let abi_name = match 段.get(3) {
                 Some(Token::Str(n)) | Some(Token::Ident(n)) => n.to_string(),
-                _ => return err("expected a name after add outs fn"),
+                _ => return err("`add outs(` must be followed by an ABI name"),
+            };
+            if !matches!(段.get(4), Some(Token::Sym(")"))) || !matches!(段.get(5), Some(Token::Kw("fn"))) {
+                return err("write external declarations as `add outs(ABI) fn \"name\" (params) ret`");
+            }
+            let name = match 段.get(6) {
+                Some(Token::Str(n)) | Some(Token::Ident(n)) => n.to_string(),
+                _ => return err("expected a name after add outs(ABI) fn"),
             };
             if 段.iter().any(|t| *t == Token::Sym("=")) {
-                return err("an external function declaration has no body - the body lives in C");
+                return err("an external function declaration has no body - the body lives in the other language");
             }
-            let (params, after) = parse_params(段)?;
-            let ret = match 段.get(after) {
+            let (params, after) = parse_params(&段[6..])?;
+            let ret = match 段.get(6 + after) {
                 Some(Token::Kw(t)) => Ty((*t).to_string()),
+                Some(Token::Ident(t)) => Ty(t.to_string()),
                 _ => return err("add outs fn is missing a return type (external function boundary types are mandatory)"),
             };
+            let abi = ABI表
+                .with(|t| t.borrow().get(&abi_name).cloned())
+                .ok_or_else(|| BuildError {
+                    message: format!("ABI \"{}\" has not been defined - write `add abi {}:` first", abi_name, abi_name),
+                    code: prion_error::Code::E201,
+                    line: CUR_LINE.with(|c| c.get()),
+                    file: String::new(),
+                })?;
             let param_tys: Vec<Ty> = params.iter().map(|(_, t)| t.clone()).collect();
+            let mut arg_reps: Vec<AbiRep> = Vec::with_capacity(param_tys.len());
+            for t in &param_tys {
+                match abi.rules.get(&t.0).cloned() {
+                    Some(r) => arg_reps.push(r),
+                    None => {
+                        return err(format!(
+                            "type \"{}\" has no rule in ABI \"{}\" - add `{} = ...` to the ABI definition",
+                            t.0, abi_name, t.0
+                        ))
+                    }
+                }
+            }
+            let ret_rep = match abi.rules.get(&ret.0).cloned() {
+                Some(r) => r,
+                None => {
+                    return err(format!(
+                        "return type \"{}\" has no rule in ABI \"{}\" - add `{} = ...` to the ABI definition",
+                        ret.0, abi_name, ret.0
+                    ))
+                }
+            };
             self.fns.insert(
-                format!("{}|{}", self.block, name.clone()),
+                format!("{}|{}|{}", self.module, self.block, name.clone()),
                 FnSig { params: param_tys.clone(), ret: ret.clone(), is_outs: true, hidden: Vec::new() },
             );
-            self.externs.push(ExternFn { name: name.to_string(), params: param_tys, ret });
+            self.externs.push(ExternFn {
+                name: name.to_string(),
+                params: param_tys,
+                ret,
+                conv: abi.conv.clone(),
+                arg_reps,
+                ret_rep,
+            });
             return Ok(());
         }
 
@@ -6423,6 +6653,10 @@ Ok(v) => v,
                         prion_parser::StructKind::Match => Kind::Match,
                         prion_parser::StructKind::For => Kind::For,
                         prion_parser::StructKind::Case => return err("case cannot appear on its own"),
+                        prion_parser::StructKind::Abi => {
+                            j += 1;
+                            continue;
+                        },
                         prion_parser::StructKind::Spawn => {
                             if let Some(Token::Ident(n) | Token::Str(n)) = head.get(2) {
                                 let payload = 解析token载荷(head);
@@ -6914,7 +7148,6 @@ fn parse_type_def(段: &[Token]) -> Result<Option<StructType>, BuildError> {
         let fields = parse_field_list(&段[eq + 2..])?;
         return Ok(Some(StructType { name: name.to_string(), params, fields, variants: Vec::new() }));
     }
-    
     if matches!(段.get(eq + 1), Some(Token::Kw(_)) | Some(Token::Ident(_))) {
         let has_bar = 段[eq + 1..].iter().any(|t| *t == Token::Sym("|"));
         if !has_bar { return Ok(None); }
@@ -6949,7 +7182,6 @@ fn parse_field_list(段: &[Token]) -> Result<Vec<(String, Ty)>, BuildError> {
     for a in split_args(&段[..end]) {
         let (fname, 尾) = match a.first() {
             Some(Token::Ident(n)) | Some(Token::Str(n)) => (n.to_string(), &a[1..]),
-            
             Some(Token::Kw(_)) | Some(Token::Int(_)) => ((fields.len() + 1).to_string(), &a[..]),
             _ => return err("field is missing a name"),
         };
@@ -7275,6 +7507,9 @@ fn 预扫泛型语句体(stmts: &[AstStmt], module: &str, block: &str) {
 
 fn 注入槽参数_prep(fb: &mut Builder, key: &str) -> Vec<(String, Ty)> {
     let used = fn_used表.with(|g| g.borrow().get(key).cloned()).unwrap_or_default();
+    if std::env::var("PRION_DBG_SLOTS").as_deref() == Ok("1") {
+        eprintln!("prep key={} n={} names={:?}", key, used.len(), used.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    }
     for (vn, vty) in &used {
         let pid = fb.new_local(Some(vn.clone()), Ty(format!("{}*", vty.0)), true, false);
         fb.exposed.insert(vn.clone(), pid);
@@ -7547,6 +7782,15 @@ pub fn build(ast: &AstProgram, typeck: &std::collections::BTreeMap<u32, String>)
                 }
                     }
     }
+
+    let abis = 收集abi(ast)?;
+    ABI表.with(|t| {
+        let mut m = t.borrow_mut();
+        m.clear();
+        for a in &abis {
+            m.insert(a.name.clone(), a.clone());
+        }
+    });
 
     
     for b in &ast.blocks {
@@ -8153,6 +8397,9 @@ pub fn build(ast: &AstProgram, typeck: &std::collections::BTreeMap<u32, String>)
                     if l.loop_local {
                         continue;
                     }
+                    if 是调用 && l.ty.0 == "str" && prion_ir::返回自有串(调名) {
+                        continue;
+                    }
                     if 是调用 && !名集.contains(调名) {
                         continue;
                     }
@@ -8199,7 +8446,7 @@ pub fn build(ast: &AstProgram, typeck: &std::collections::BTreeMap<u32, String>)
     }
     
     禁裸传校验(&functions, &types)?;
-    Ok(Program { functions, types, externs, objects: Vec::new(), owned_elem: Default::default(), 值入列: Default::default(), 平铺: Default::default(), owned_fields: Default::default() })
+    Ok(Program { functions, types, externs, abis, objects: Vec::new(), owned_elem: Default::default(), 值入列: Default::default(), 平铺: Default::default(), owned_fields: Default::default() })
 }
 
 

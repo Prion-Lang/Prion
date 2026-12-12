@@ -1,9 +1,4 @@
-
-
-
-
-
-use prion_ir::{BlockId, Exit, Function, Local, Place, Program, Rvalue, Stmt, Value};
+use prion_ir::{BlockId, Exit, Function, Local, LocalId, Place, Program, Rvalue, Stmt, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 
@@ -28,111 +23,29 @@ fn 前驱表(f: &Function) -> Vec<Vec<BlockId>> {
 }
 
 
-fn 链深(idom: &[Option<BlockId>], mut b: BlockId) -> usize {
-    let mut d = 0;
-    while let Some(p) = idom[b as usize] {
-        d += 1;
-        b = p;
-        if d > 100000 {
-            break;
-        }
-    }
-    d
-}
-
-
-fn 求交(idom: &[Option<BlockId>], mut a: BlockId, mut b: BlockId) -> BlockId {
-    let mut 圈 = 0;
-    while a != b {
-        let da = 链深(idom, a);
-        let db = 链深(idom, b);
-        if da >= db {
-            match idom[a as usize] {
-                Some(p) => a = p,
-                None => return a,
-            }
-        } else {
-            match idom[b as usize] {
-                Some(p) => b = p,
-                None => return b,
-            }
-        }
-        圈 += 1;
-        if 圈 > 100000 {
-            break;
-        }
-    }
-    a
-}
-
-
-fn 支配树(f: &Function) -> Vec<Option<BlockId>> {
+fn 前序(f: &Function) -> Vec<BlockId> {
     let n = f.blocks.len();
-    let mut idom: Vec<Option<BlockId>> = vec![None; n];
+    let mut 见 = vec![false; n];
+    let mut 出 = Vec::new();
     if n == 0 {
-        return idom;
+        return 出;
     }
-    let ps = 前驱表(f);
-    let mut 变 = true;
-    let mut 轮 = 0;
-    while 变 && 轮 < 500 {
-        变 = false;
-        轮 += 1;
-        for b in 1..n {
-            let mut 新: Option<BlockId> = None;
-            for &p in &ps[b] {
-                
-                if idom[p as usize].is_none() && p != 0 {
-                    continue;
-                }
-                新 = match 新 {
-                    None => Some(p),
-                    Some(x) => Some(求交(&idom, x, p)),
-                };
-            }
-            if 新 != idom[b] {
-                idom[b] = 新;
-                变 = true;
-            }
-        }
-    }
-    idom
-}
-
-
-fn 支配边界(f: &Function, idom: &[Option<BlockId>], ps: &[Vec<BlockId>]) -> Vec<BTreeSet<BlockId>> {
-    let n = f.blocks.len();
-    let mut df: Vec<BTreeSet<BlockId>> = vec![BTreeSet::new(); n];
-    for b in 0..n {
-        if ps[b].len() < 2 {
+    let mut 栈 = vec![0usize];
+    while let Some(b) = 栈.pop() {
+        if b >= n || 见[b] {
             continue;
         }
-        let 停 = idom[b];
-        for &p in &ps[b] {
-            let mut 跑 = p;
-            let mut 圈 = 0;
-            while Some(跑) != 停 {
-                
-                if 跑 != 0 {
-                    df[跑 as usize].insert(b as BlockId);
-                }
-                match idom[跑 as usize] {
-                    Some(上) => {
-                        if 上 == 跑 {
-                            break;
-                        }
-                        跑 = 上;
-                    }
-                    None => break,
-                }
-                圈 += 1;
-                if 圈 > 100000 {
-                    break;
-                }
+        见[b] = true;
+        出.push(b as BlockId);
+        let mut 孩 = 后继(f, b);
+        孩.reverse();
+        for c in 孩 {
+            if (c as usize) < n && !见[c as usize] {
+                栈.push(c as usize);
             }
         }
     }
-    df
+    出
 }
 
 
@@ -141,8 +54,8 @@ fn 是标量(t: &str) -> bool {
 }
 
 
-fn 新局部(f: &mut Function, 名: String, ty: prion_ir::Ty) -> prion_ir::LocalId {
-    let id = f.locals.len() as prion_ir::LocalId;
+fn 新局部(f: &mut Function, 名: String, ty: prion_ir::Ty) -> LocalId {
+    let id = f.locals.len() as LocalId;
     f.locals.push(Local {
         name: Some(名),
         ty,
@@ -158,107 +71,95 @@ fn 新局部(f: &mut Function, 名: String, ty: prion_ir::Ty) -> prion_ir::Local
 }
 
 
-fn 换值(v: &mut Value, 版: &BTreeMap<prion_ir::LocalId, prion_ir::LocalId>) {
+fn 改值<F: FnMut(LocalId) -> LocalId>(v: &mut Value, g: &mut F) {
     if let Value::Local(id) = v {
-        if let Some(n) = 版.get(id) {
-            *id = *n;
-        }
+        *id = g(*id);
     }
 }
 
 
-fn 换位(p: &mut Place, 版: &BTreeMap<prion_ir::LocalId, prion_ir::LocalId>) {
-    if let Some(n) = 版.get(&p.base) {
-        p.base = *n;
-    }
+fn 改位<F: FnMut(LocalId) -> LocalId>(p: &mut Place, g: &mut F) {
+    p.base = g(p.base);
 }
 
 
-fn 换右值(r: &mut Rvalue, 版: &BTreeMap<prion_ir::LocalId, prion_ir::LocalId>) {
+fn 改右值<F: FnMut(LocalId) -> LocalId>(r: &mut Rvalue, g: &mut F) {
     match r {
-        Rvalue::Use(p) => 换位(p, 版),
-        Rvalue::Ref(_) => {}
-        Rvalue::Const(v) => 换值(v, 版),
+        Rvalue::Use(p) | Rvalue::Ref(p) => 改位(p, g),
+        Rvalue::Const(v) => 改值(v, g),
         Rvalue::BinOp { lhs, rhs, .. } => {
-            换值(lhs, 版);
-            换值(rhs, 版);
+            改值(lhs, g);
+            改值(rhs, g);
         }
         Rvalue::Call { args, .. } | Rvalue::CallIndirect { args, .. } => {
             for a in args {
-                换值(a, 版);
+                改值(a, g);
             }
         }
         Rvalue::ListLit { elems } => {
             for e in elems {
-                换值(e, 版);
+                改值(e, g);
             }
         }
         Rvalue::ListGet { list, index } => {
-            换值(list, 版);
-            换值(index, 版);
+            改值(list, g);
+            改值(index, g);
         }
         Rvalue::MapLit { pairs } => {
             for (_, v) in pairs {
-                换值(v, 版);
+                改值(v, g);
             }
         }
         Rvalue::MapGet { map, key } => {
-            换值(map, 版);
-            换值(key, 版);
+            改值(map, g);
+            改值(key, g);
         }
         Rvalue::VariantLit { args, .. } => {
             for a in args {
-                换值(a, 版);
+                改值(a, g);
             }
         }
-        Rvalue::VariantTag(v) => 换值(v, 版),
-        Rvalue::VariantGet { value, .. } => 换值(value, 版),
+        Rvalue::VariantTag(v) => 改值(v, g),
+        Rvalue::VariantGet { value, .. } => 改值(value, g),
         Rvalue::CtxArray { args } => {
             for a in args {
-                换值(a, 版);
+                改值(a, g);
             }
         }
-        Rvalue::CtxGet { ctx, .. } => {
-            if let Some(n) = 版.get(ctx) {
-                *ctx = *n;
-            }
-        }
+        Rvalue::CtxGet { ctx, .. } => *ctx = g(*ctx),
         Rvalue::FnRef { .. } => {}
     }
 }
 
 
-fn 换语句(s: &mut Stmt, 版: &BTreeMap<prion_ir::LocalId, prion_ir::LocalId>) {
+fn 改语句<F: FnMut(LocalId) -> LocalId>(s: &mut Stmt, g: &mut F) {
     match s {
         Stmt::Assign { lhs, rhs } | Stmt::AssignRelease { lhs, rhs } => {
-            换右值(rhs, 版);
-            换位(lhs, 版);
+            改右值(rhs, g);
+            if !lhs.proj.is_empty() {
+                改位(lhs, g);
+            }
         }
         Stmt::Call { args, .. } => {
             for a in args {
-                换值(a, 版);
+                改值(a, g);
             }
         }
         Stmt::ListSet { list, index, value } => {
-            换值(list, 版);
-            换值(index, 版);
-            换值(value, 版);
+            改值(list, g);
+            改值(index, g);
+            改值(value, g);
         }
         Stmt::MapSet { map, key, value } => {
-            换值(map, 版);
-            换值(key, 版);
-            换值(value, 版);
+            改值(map, g);
+            改值(key, g);
+            改值(value, g);
         }
-        Stmt::AccessBegin(p) | Stmt::AccessEnd(p) => 换位(p, 版),
-        Stmt::Assert { cond, .. } => 换值(cond, 版),
+        Stmt::AccessBegin(p) | Stmt::AccessEnd(p) => 改位(p, g),
+        Stmt::Assert { cond, .. } => 改值(cond, g),
         Stmt::Asm(form) => {
-            for (_, v, _) in &mut form.outs {
-                if let Some(n) = 版.get(v) {
-                    *v = *n;
-                }
-            }
             for (_, v) in &mut form.ins {
-                换值(v, 版);
+                改值(v, g);
             }
         }
         Stmt::Alloc { .. } | Stmt::Bind { .. } | Stmt::Drop { .. } | Stmt::DropVar { .. } => {}
@@ -266,11 +167,20 @@ fn 换语句(s: &mut Stmt, 版: &BTreeMap<prion_ir::LocalId, prion_ir::LocalId>)
 }
 
 
-fn 待版本化(f: &Function) -> BTreeSet<prion_ir::LocalId> {
+fn 改出口<F: FnMut(LocalId) -> LocalId>(e: &mut Exit, g: &mut F) {
+    match e {
+        Exit::Return(Some(v)) => 改值(v, g),
+        Exit::Branch { cond, .. } => 改值(cond, g),
+        _ => {}
+    }
+}
+
+
+fn 待版本化(f: &Function) -> BTreeSet<LocalId> {
     let n = f.locals.len();
     let mut 写数 = vec![0usize; n];
-    let mut 取址: BTreeSet<prion_ir::LocalId> = BTreeSet::new();
-    let mut 绑对象: BTreeSet<prion_ir::LocalId> = BTreeSet::new();
+    let mut 取址: BTreeSet<LocalId> = BTreeSet::new();
+    let mut 绑对象: BTreeSet<LocalId> = BTreeSet::new();
     for b in &f.blocks {
         for s in &b.stmts {
             if let Stmt::Assign { lhs, rhs } = s {
@@ -291,16 +201,16 @@ fn 待版本化(f: &Function) -> BTreeSet<prion_ir::LocalId> {
         if 写数[i] < 2 {
             continue;
         }
-        if l.is_param || !是标量(&l.ty.0) || 取址.contains(&(i as prion_ir::LocalId)) {
+        if l.is_param || !是标量(&l.ty.0) || 取址.contains(&(i as LocalId)) {
             continue;
         }
-        if 绑对象.contains(&(i as prion_ir::LocalId)) {
+        if 绑对象.contains(&(i as LocalId)) {
             continue;
         }
         if l.name.as_deref().map(|x| x.contains('#')).unwrap_or(false) {
             continue;
         }
-        出.insert(i as prion_ir::LocalId);
+        出.insert(i as LocalId);
     }
     出
 }
@@ -317,61 +227,119 @@ fn 补实参(f: &mut Function, 从: BlockId, 到: BlockId, 值: Value) {
 }
 
 
-fn 重命名(
-    f: &mut Function,
-    块: BlockId,
-    有φ: &[BTreeMap<prion_ir::LocalId, prion_ir::LocalId>],
-    子: &[Vec<BlockId>],
-    mut 版: BTreeMap<prion_ir::LocalId, prion_ir::LocalId>,
-    改: &BTreeSet<prion_ir::LocalId>,
-    计数: &mut usize,
-) {
-    for (&v, &phi) in &有φ[块 as usize] {
-        版.insert(v, phi);
+fn 空语句() -> Stmt {
+    Stmt::Assign {
+        lhs: Place::local(0),
+        rhs: Rvalue::Const(Value::Int(0)),
     }
-    let 长 = f.blocks[块 as usize].stmts.len();
-    for si in 0..长 {
-        let mut s = std::mem::replace(
-            &mut f.blocks[块 as usize].stmts[si],
-            Stmt::Assign { lhs: prion_ir::Place::local(0), rhs: prion_ir::Rvalue::Const(prion_ir::Value::Int(0)) },
-        );
-        
-        let 原写 = match &s {
-            Stmt::Assign { lhs, .. } if lhs.proj.is_empty() => Some(lhs.base),
-            _ => None,
-        };
-        
-        换语句(&mut s, &版);
-        
-        if let (Some(v), Stmt::Assign { lhs, .. }) = (原写, &mut s) {
-            if 改.contains(&v) {
-                let ty = f.locals[v as usize].ty.clone();
-                let 名 = f.locals[v as usize].name.clone().unwrap_or_default();
-                *计数 += 1;
-                let 新 = 新局部(f, format!("{}$v{}", 名, 计数), ty);
-                版.insert(v, 新);
-                lhs.base = 新;
+}
+
+
+struct 构造器<'a> {
+    f: &'a mut Function,
+    前: Vec<Vec<BlockId>>,
+    当前: Vec<BTreeMap<LocalId, LocalId>>,
+    改: &'a BTreeSet<LocalId>,
+    待填: Vec<(BlockId, LocalId)>,
+    正在: Vec<BTreeSet<LocalId>>,
+    计数: usize,
+}
+
+impl<'a> 构造器<'a> {
+    fn 新版本(&mut self, 变量: LocalId) -> LocalId {
+        let ty = self.f.locals[变量 as usize].ty.clone();
+        let 名 = self.f.locals[变量 as usize].name.clone().unwrap_or_default();
+        self.计数 += 1;
+        新局部(self.f, format!("{}$v{}", 名, self.计数), ty)
+    }
+
+    fn 建φ(&mut self, 块: BlockId, 变量: LocalId) -> LocalId {
+        let ty = self.f.locals[变量 as usize].ty.clone();
+        let 名 = self.f.locals[变量 as usize].name.clone().unwrap_or_default();
+        self.计数 += 1;
+        let phi = 新局部(self.f, format!("{}$φ{}", 名, self.计数), ty.clone());
+        self.f.blocks[块 as usize].params.push((phi, ty));
+        self.当前[块 as usize].insert(变量, phi);
+        self.待填.push((块, 变量));
+        phi
+    }
+
+    fn 读(&mut self, 块: BlockId, 变量: LocalId) -> LocalId {
+        if let Some(&v) = self.当前[块 as usize].get(&变量) {
+            return v;
+        }
+        let 前 = self.前[块 as usize].clone();
+        if 前.is_empty() {
+            return 变量;
+        }
+        if 前.len() == 1 {
+            if !self.正在[块 as usize].insert(变量) {
+                return 变量;
+            }
+            let v = self.读(前[0], 变量);
+            self.正在[块 as usize].remove(&变量);
+            self.当前[块 as usize].insert(变量, v);
+            return v;
+        }
+        self.建φ(块, 变量)
+    }
+
+    fn 处理块(&mut self, 块: BlockId) {
+        let 改 = self.改;
+        let 长 = self.f.blocks[块 as usize].stmts.len();
+        for si in 0..长 {
+            let mut s = std::mem::replace(&mut self.f.blocks[块 as usize].stmts[si], 空语句());
+            let 原写 = match &s {
+                Stmt::Assign { lhs, .. } | Stmt::AssignRelease { lhs, .. }
+                    if lhs.proj.is_empty() && 改.contains(&lhs.base) =>
+                {
+                    Some(lhs.base)
+                }
+                _ => None,
+            };
+            改语句(&mut s, &mut |id: LocalId| {
+                if 改.contains(&id) {
+                    self.读(块, id)
+                } else {
+                    id
+                }
+            });
+            if let Some(v) = 原写 {
+                let 新 = self.新版本(v);
+                match &mut s {
+                    Stmt::Assign { lhs, .. } | Stmt::AssignRelease { lhs, .. } => lhs.base = 新,
+                    _ => {}
+                }
+                self.当前[块 as usize].insert(v, 新);
+            }
+            self.f.blocks[块 as usize].stmts[si] = s;
+        }
+        let mut e = std::mem::replace(&mut self.f.blocks[块 as usize].exit, Exit::Return(None));
+        改出口(&mut e, &mut |id: LocalId| {
+            if 改.contains(&id) {
+                self.读(块, id)
+            } else {
+                id
+            }
+        });
+        self.f.blocks[块 as usize].exit = e;
+    }
+
+    fn 跑(&mut self) {
+        let 序 = 前序(self.f);
+        for 块 in 序 {
+            self.处理块(块);
+        }
+        let mut i = 0;
+        while i < self.待填.len() {
+            let (块, 变量) = self.待填[i];
+            i += 1;
+            let 前 = self.前[块 as usize].clone();
+            for p in 前 {
+                let v = self.读(p, 变量);
+                补实参(self.f, p, 块, Value::Local(v));
             }
         }
-        f.blocks[块 as usize].stmts[si] = s;
-    }
-    
-    match &mut f.blocks[块 as usize].exit {
-        Exit::Return(Some(v)) => 换值(v, &版),
-        Exit::Branch { cond, .. } => 换值(cond, &版),
-        _ => {}
-    }
-    
-    let 目标: Vec<BlockId> = 后继(f, 块 as usize);
-    for t in 目标 {
-        for (&v, _) in &有φ[t as usize] {
-            let 值 = Value::Local(*版.get(&v).unwrap_or(&v));
-            补实参(f, 块, t, 值);
-        }
-    }
-    let 孩: Vec<BlockId> = 子[块 as usize].clone();
-    for c in 孩 {
-        重命名(f, c, 有φ, 子, 版.clone(), 改, 计数);
     }
 }
 
@@ -384,62 +352,22 @@ fn 构造(f: &mut Function) {
     if 改.is_empty() {
         return;
     }
-    
     if f.blocks.iter().any(|b| !b.params.is_empty()) {
         return;
     }
-    let idom = 支配树(f);
-    let ps = 前驱表(f);
-    let df = 支配边界(f, &idom, &ps);
-    
-    let mut 定义块: BTreeMap<prion_ir::LocalId, BTreeSet<BlockId>> = BTreeMap::new();
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for s in &b.stmts {
-            if let Stmt::Assign { lhs, .. } = s {
-                if lhs.proj.is_empty() && 改.contains(&lhs.base) {
-                    定义块.entry(lhs.base).or_default().insert(bi as BlockId);
-                }
-            }
-        }
-    }
-    
-    let 块数 = f.blocks.len();
-    let mut 有φ: Vec<BTreeMap<prion_ir::LocalId, prion_ir::LocalId>> = vec![BTreeMap::new(); 块数];
-    let mut 计数 = 0usize;
-    for (&v, 起点) in &定义块 {
-        let ty = f.locals[v as usize].ty.clone();
-        let 名 = f.locals[v as usize].name.clone().unwrap_or_default();
-        let mut 队列: Vec<BlockId> = 起点.iter().copied().collect();
-        let mut 已插: BTreeSet<BlockId> = BTreeSet::new();
-        while let Some(b) = 队列.pop() {
-            let 界: Vec<BlockId> = df[b as usize].iter().copied().collect();
-            for d in 界 {
-                if !已插.insert(d) {
-                    continue;
-                }
-                计数 += 1;
-                let phi = 新局部(f, format!("{}$φ{}", 名, 计数), ty.clone());
-                f.blocks[d as usize].params.push((phi, ty.clone()));
-                有φ[d as usize].insert(v, phi);
-                if !起点.contains(&d) {
-                    队列.push(d);
-                }
-            }
-        }
-    }
-    
-    let mut 子: Vec<Vec<BlockId>> = vec![Vec::new(); 块数];
-    for (i, p) in idom.iter().enumerate() {
-        if let Some(p) = p {
-            if (*p as usize) < 块数 && i > 0 {
-                子[*p as usize].push(i as BlockId);
-            }
-        }
-    }
-    let mut 计数2 = 0usize;
-    重命名(f, 0, &有φ, &子, BTreeMap::new(), &改, &mut 计数2);
+    let 前 = 前驱表(f);
+    let n = f.blocks.len();
+    let mut 器 = 构造器 {
+        f,
+        前,
+        当前: vec![BTreeMap::new(); n],
+        改: &改,
+        待填: Vec::new(),
+        正在: vec![BTreeSet::new(); n],
+        计数: 0,
+    };
+    器.跑();
 }
-
 
 
 fn 消除平凡φ(f: &mut Function) {
@@ -457,7 +385,7 @@ fn 消除平凡φ(f: &mut Function) {
                     break;
                 }
                 let 前 = 前驱表(f);
-                let mut 值: Option<prion_ir::LocalId> = None;
+                let mut 值: Option<LocalId> = None;
                 let mut 可消 = true;
                 let mut 边数 = 0;
                 for p in &前[bi] {
@@ -495,20 +423,26 @@ fn 消除平凡φ(f: &mut Function) {
                     continue;
                 }
                 let Some(目标) = 值 else { continue };
-                
-                let mut 版: BTreeMap<prion_ir::LocalId, prion_ir::LocalId> = BTreeMap::new();
+                let mut 版: BTreeMap<LocalId, LocalId> = BTreeMap::new();
                 版.insert(*pid, 目标);
+                let mut 映 = |id: LocalId| 版.get(&id).copied().unwrap_or(id);
                 for b in &mut f.blocks {
                     for s in &mut b.stmts {
-                        换语句(s, &版);
+                        改语句(s, &mut 映);
                     }
                     match &mut b.exit {
-                        Exit::Return(Some(v)) => 换值(v, &版),
-                        Exit::Branch { cond, .. } => 换值(cond, &版),
+                        Exit::Return(Some(v)) => 改值(v, &mut 映),
+                        Exit::Branch { cond, targets } => {
+                            改值(cond, &mut 映);
+                            for s in targets {
+                                for a in &mut s.args {
+                                    改值(a, &mut 映);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
-                
                 f.blocks[bi].params.remove(k);
                 for p in &前[bi] {
                     if let Exit::Branch { targets, .. } = &mut f.blocks[*p as usize].exit {
@@ -530,19 +464,19 @@ fn 消除平凡φ(f: &mut Function) {
 }
 
 
-fn 走值<F: FnMut(&mut prion_ir::LocalId)>(v: &mut Value, g: &mut F) {
+fn 走值<F: FnMut(&mut LocalId)>(v: &mut Value, g: &mut F) {
     if let Value::Local(id) = v {
         g(id);
     }
 }
 
 
-fn 走位<F: FnMut(&mut prion_ir::LocalId)>(p: &mut Place, g: &mut F) {
+fn 走位<F: FnMut(&mut LocalId)>(p: &mut Place, g: &mut F) {
     g(&mut p.base);
 }
 
 
-fn 走右值<F: FnMut(&mut prion_ir::LocalId)>(r: &mut Rvalue, g: &mut F) {
+fn 走右值<F: FnMut(&mut LocalId)>(r: &mut Rvalue, g: &mut F) {
     match r {
         Rvalue::Use(p) | Rvalue::Ref(p) => 走位(p, g),
         Rvalue::Const(v) => 走值(v, g),
@@ -591,7 +525,7 @@ fn 走右值<F: FnMut(&mut prion_ir::LocalId)>(r: &mut Rvalue, g: &mut F) {
 }
 
 
-fn 走语句<F: FnMut(&mut prion_ir::LocalId)>(s: &mut Stmt, g: &mut F) {
+fn 走语句<F: FnMut(&mut LocalId)>(s: &mut Stmt, g: &mut F) {
     match s {
         Stmt::Assign { lhs, rhs } | Stmt::AssignRelease { lhs, rhs } => {
             走位(lhs, g);
@@ -628,7 +562,7 @@ fn 走语句<F: FnMut(&mut prion_ir::LocalId)>(s: &mut Stmt, g: &mut F) {
 }
 
 
-fn 走出口<F: FnMut(&mut prion_ir::LocalId)>(e: &mut Exit, g: &mut F) {
+fn 走出口<F: FnMut(&mut LocalId)>(e: &mut Exit, g: &mut F) {
     match e {
         Exit::Return(Some(v)) => 走值(v, g),
         Exit::Branch { cond, targets } => {
@@ -657,29 +591,28 @@ fn 清死局部(f: &mut Function) {
             }
         }
         for s in &mut b.stmts {
-            走语句(s, &mut |id: &mut prion_ir::LocalId| {
+            走语句(s, &mut |id: &mut LocalId| {
                 if (*id as usize) < n {
                     用[*id as usize] = true;
                 }
             });
         }
-        走出口(&mut b.exit, &mut |id: &mut prion_ir::LocalId| {
+        走出口(&mut b.exit, &mut |id: &mut LocalId| {
             if (*id as usize) < n {
                 用[*id as usize] = true;
             }
         });
     }
     for (i, l) in f.locals.iter().enumerate() {
-        
         if l.is_param || l.obj.is_some() || l.fn_owned {
             用[i] = true;
         }
     }
-    let mut 映 = vec![0 as prion_ir::LocalId; n];
+    let mut 映 = vec![0 as LocalId; n];
     let mut 新表: Vec<Local> = Vec::new();
     for i in 0..n {
         if 用[i] {
-            映[i] = 新表.len() as prion_ir::LocalId;
+            映[i] = 新表.len() as LocalId;
             新表.push(f.locals[i].clone());
         }
     }
@@ -692,11 +625,11 @@ fn 清死局部(f: &mut Function) {
             *pid = 映[*pid as usize];
         }
         for s in &mut b.stmts {
-            走语句(s, &mut |id: &mut prion_ir::LocalId| {
+            走语句(s, &mut |id: &mut LocalId| {
                 *id = 映[*id as usize];
             });
         }
-        走出口(&mut b.exit, &mut |id: &mut prion_ir::LocalId| {
+        走出口(&mut b.exit, &mut |id: &mut LocalId| {
             *id = 映[*id as usize];
         });
     }

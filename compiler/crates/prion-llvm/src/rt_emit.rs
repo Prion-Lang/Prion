@@ -1069,6 +1069,8 @@ impl<'ctx, 'a> 发射器<'ctx, 'a> {
         self.str_empty_fn();
         self.str_free_fn();
         self.str_copy_fn();
+        self.to_c_str_fn();
+        self.from_c_str_fn();
         self.utf8_len_fn();
         self.char_len_fn();
         self.byte_len_fn();
@@ -1230,6 +1232,72 @@ impl<'ctx, 'a> 发射器<'ctx, 'a> {
         self.调(self.memcpy(), &[b.into(), p0.into(), n.into()], "");
         let zp = unsafe { self.b.build_gep(self.i8t(), b, &[n], "ze") }.unwrap();
         self.b.build_store(zp, self.i8t().const_zero()).unwrap();
+        let mut sv = st.get_undef();
+        sv = self.b.build_insert_value(sv, b, 0, "c0").unwrap().into_struct_value();
+        sv = self.b.build_insert_value(sv, n, 1, "c1").unwrap().into_struct_value();
+        self.b.build_store(sret, sv).unwrap();
+        self.b.build_return(None).unwrap();
+    }
+
+    fn to_c_str_fn(&self) {
+        let f = self.函数("prion_to_c_str", Some(self.p()), &[self.p()], false);
+        if !self.入口(f) {
+            return;
+        }
+        let sp = f.get_nth_param(0).unwrap().into_pointer_value();
+        let st = self.串型();
+        let alloc = self.函数("prion_str_alloc", Some(self.p()), &[self.i64t().into()], false);
+        let b_np = self.块(f, "tcnp");
+        let b_in = self.块(f, "tcin");
+        self.b
+            .build_conditional_branch(self.b.build_is_null(sp, "sn").unwrap(), b_np, b_in)
+            .unwrap();
+        self.b.position_at_end(b_np);
+        let p = self
+            .调(alloc, &[self.i64t().const_int(1, false).into()], "p")
+            .unwrap()
+            .into_pointer_value();
+        self.b.build_store(p, self.i8t().const_zero()).unwrap();
+        self.b.build_return(Some(&p)).unwrap();
+        self.b.position_at_end(b_in);
+        let pp = self.b.build_struct_gep(st, sp, 0, "cp").unwrap();
+        let p0 = self.b.build_load(self.p(), pp, "cv").unwrap().into_pointer_value();
+        let nl = self.b.build_struct_gep(st, sp, 1, "cn").unwrap();
+        let n = self.b.build_load(self.i64t(), nl, "cnv").unwrap().into_int_value();
+        let sz = self.b.build_int_add(n, self.i64t().const_int(1, false), "sz").unwrap();
+        let b = self.调(alloc, &[sz.into()], "b").unwrap().into_pointer_value();
+        let e = self.串("");
+        let ps = self
+            .b
+            .build_select(self.b.build_is_null(p0, "pn").unwrap(), e, p0, "psel")
+            .unwrap()
+            .into_pointer_value();
+        self.调(self.memcpy(), &[b.into(), ps.into(), n.into()], "");
+        let zp = unsafe { self.b.build_gep(self.i8t(), b, &[n], "ze") }.unwrap();
+        self.b.build_store(zp, self.i8t().const_zero()).unwrap();
+        self.b.build_return(Some(&b)).unwrap();
+    }
+
+    fn from_c_str_fn(&self) {
+        let f = self.函数("prion_from_c_str", None, &[self.p(), self.i64t().into()], false);
+        if !self.入口(f) {
+            return;
+        }
+        let sret = f.get_nth_param(0).unwrap().into_pointer_value();
+        let addr = f.get_nth_param(1).unwrap().into_int_value();
+        let st = self.串型();
+        let cs = self.b.build_int_to_ptr(addr, self.pt(), "cs").unwrap();
+        let e = self.串("");
+        let cp = self
+            .b
+            .build_select(self.b.build_is_null(cs, "cn").unwrap(), e, cs, "cpsel")
+            .unwrap()
+            .into_pointer_value();
+        let n = self.调(self.strlen(), &[cp.into()], "n").unwrap().into_int_value();
+        let alloc = self.函数("prion_str_alloc", Some(self.p()), &[self.i64t().into()], false);
+        let sz = self.b.build_int_add(n, self.i64t().const_int(1, false), "sz").unwrap();
+        let b = self.调(alloc, &[sz.into()], "b").unwrap().into_pointer_value();
+        self.调(self.memcpy(), &[b.into(), cp.into(), sz.into()], "");
         let mut sv = st.get_undef();
         sv = self.b.build_insert_value(sv, b, 0, "c0").unwrap().into_struct_value();
         sv = self.b.build_insert_value(sv, n, 1, "c1").unwrap().into_struct_value();
@@ -4997,7 +5065,7 @@ done:
   ret void
 }
 
-define void @prion_map_free(ptr %m, i64 %vstr) {
+define void @prion_map_free(ptr %m, i64 %vstr, ptr %efree) {
 entry:
   %mn = icmp eq ptr %m, null
   br i1 %mn, label %done, label %init
@@ -5022,6 +5090,22 @@ fk:
   call void @prion_str_free(ptr %kv)
   br label %vv
 vv:
+  %en = icmp eq ptr %efree, null
+  br i1 %en, label %vstr_chk, label %efree_call
+efree_call:
+  %fe2 = getelementptr %rt.M, ptr %m, i32 0, i32 2
+  %esz2 = load i64, ptr %fe2
+  %fs2 = getelementptr %rt.M, ptr %m, i32 0, i32 3
+  %sgn2 = load i64, ptr %fs2
+  %mfvp = getelementptr %rt.M, ptr %m, i32 0, i32 7
+  %mvp = load ptr, ptr %mfvp
+  %o2 = mul i64 %i, %esz2
+  %sl2 = getelementptr i8, ptr %mvp, i64 %o2
+  %pv2 = call i64 @prion_slot_get(ptr %sl2, i64 %esz2, i64 %sgn2)
+  %pp2 = inttoptr i64 %pv2 to ptr
+  call void %efree(ptr %pp2)
+  br label %next
+vstr_chk:
   %vn = icmp eq i64 %vstr, 0
   br i1 %vn, label %next, label %vfree
 vfree:
@@ -5298,7 +5382,7 @@ go:
   ret void
 }
 
-define void @prion_map_put_s(ptr %m, i64 %k, ptr %v, i64 %kty) {
+define void @prion_map_put_s(ptr %m, i64 %k, ptr %v, i64 %kty, i64 %freestr) {
 entry:
   %i = call i64 @prion_map_probe_n(ptr %m, i64 %k, i64 %kty)
   %found = icmp sge i64 %i, 0
@@ -5310,6 +5394,13 @@ upd:
   %vp = load ptr, ptr %fvp
   %o = mul i64 %i, %esz
   %sl = getelementptr i8, ptr %vp, i64 %o
+  %fsn = icmp eq i64 %freestr, 0
+  br i1 %fsn, label %ncopy, label %fre
+fre:
+  %oldp = load ptr, ptr %sl
+  call void @prion_str_free(ptr %oldp)
+  br label %ncopy
+ncopy:
   %tmp = alloca %rt.S
   call void @prion_str_copy(ptr %tmp, ptr %v)
   %sv = load %rt.S, ptr %tmp
@@ -5407,7 +5498,7 @@ go:
   ret void
 }
 
-define void @prion_map_put_n(ptr %m, i64 %k, i64 %v, i64 %kty, i64 %esz) {
+define void @prion_map_put_n(ptr %m, i64 %k, i64 %v, i64 %kty, i64 %esz, ptr %efree) {
 entry:
   %i = call i64 @prion_map_probe_n(ptr %m, i64 %k, i64 %kty)
   %found = icmp sge i64 %i, 0
@@ -5417,6 +5508,17 @@ upd:
   %vp = load ptr, ptr %fvp
   %o = mul i64 %i, %esz
   %sl = getelementptr i8, ptr %vp, i64 %o
+  %efn = icmp eq ptr %efree, null
+  br i1 %efn, label %nput, label %fre
+fre:
+  %old = load i64, ptr %sl
+  %oz = icmp eq i64 %old, 0
+  br i1 %oz, label %nput, label %docall
+docall:
+  %op = inttoptr i64 %old to ptr
+  call void %efree(ptr %op)
+  br label %nput
+nput:
   call void @prion_slot_put(ptr %sl, i64 %esz, i64 %v)
   ret void
 ins:
@@ -5548,7 +5650,7 @@ entry:
   %kty = load i64, ptr %fk
   %fe = getelementptr %rt.M, ptr %m, i32 0, i32 2
   %esz = load i64, ptr %fe
-  call void @prion_map_put_n(ptr %m, i64 %k, i64 %v, i64 %kty, i64 %esz)
+  call void @prion_map_put_n(ptr %m, i64 %k, i64 %v, i64 %kty, i64 %esz, ptr null)
   ret void
 }
 
@@ -5643,7 +5745,7 @@ ks:
   %ov = mul i64 %i, 8
   %vpp = getelementptr i8, ptr %vp, i64 %ov
   %vv = load i64, ptr %vpp
-  call void @prion_map_put_n(ptr %m, i64 %kk, i64 %vv, i64 %kty, i64 %esz)
+  call void @prion_map_put_n(ptr %m, i64 %kk, i64 %vv, i64 %kty, i64 %esz, ptr null)
   br label %next
 ki:
   %o2 = mul i64 %i, 8
@@ -5797,7 +5899,7 @@ vstr:
   %ksi = ptrtoint ptr %ksp to i64
   %fk2 = getelementptr %rt.M, ptr %m, i32 0, i32 4
   %kty2 = load i64, ptr %fk2
-  call void @prion_map_put_s(ptr %n, i64 %ksi, ptr %d, i64 %kty2)
+  call void @prion_map_put_s(ptr %n, i64 %ksi, ptr %d, i64 %kty2, i64 0)
   br label %next
 kchk:
   %fk3 = getelementptr %rt.M, ptr %m, i32 0, i32 4
@@ -5819,7 +5921,7 @@ kstr:
   %val = call i64 @prion_slot_get(ptr %sl4, i64 %es4, i64 %sg4)
   %fne = getelementptr %rt.M, ptr %n, i32 0, i32 2
   %nes = load i64, ptr %fne
-  call void @prion_map_put_n(ptr %n, i64 %kdi, i64 %val, i64 0, i64 %nes)
+  call void @prion_map_put_n(ptr %n, i64 %kdi, i64 %val, i64 0, i64 %nes, ptr null)
   br label %next
 kint:
   %ki = call i64 @prion_map_kint(ptr %m, i64 %i)

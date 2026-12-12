@@ -325,11 +325,36 @@ pub struct Variant {
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbiRep {
+    Int { bits: u32, signed: bool },
+    Float(u32),
+    Bool8,
+    CStr,
+    ByValue,
+    ByPtr,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbiDef {
+    pub name: String,
+    pub conv: String,
+    pub rules: std::collections::BTreeMap<String, AbiRep>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternFn {
     
     pub name: String,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    
+    pub conv: String,
+    
+    pub arg_reps: Vec<AbiRep>,
+    
+    pub ret_rep: AbiRep,
 }
 
 
@@ -340,6 +365,8 @@ pub struct Program {
     pub types: Vec<StructType>,
     
     pub externs: Vec<ExternFn>,
+    
+    pub abis: Vec<AbiDef>,
     
     pub objects: Vec<ObjEnt>,
     
@@ -360,7 +387,12 @@ pub fn is_container_ty(t: &str) -> bool {
 
 
 pub fn 返回自有串(名: &str) -> bool {
-    matches!(名, "concat" | "#str_copy" | "read_file" | "str_from_c")
+    matches!(
+        名,
+        "concat" | "#str_copy" | "read_file" | "str_from_c"
+            | "str" | "char" | "sub_str" | "nth_char" | "slice"
+            | "pop" | "remove" | "#str_iter_next"
+    )
 }
 
 

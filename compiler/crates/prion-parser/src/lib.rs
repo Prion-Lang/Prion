@@ -189,7 +189,7 @@ pub fn line_kind(toks: &TokStream) -> LineKind {
                 _ => LineKind::AddHide(own),
             },
             Some(Token::Kw("fn")) => LineKind::AddFn(own),
-            Some(Token::Kw("outs")) if matches!(toks.get(2), Some(Token::Kw("fn"))) => LineKind::AddOutsFn(own),
+            Some(Token::Kw("outs")) => LineKind::AddOutsFn(own),
             _ => LineKind::Other(own),
         },
         Some(Token::Kw("fn")) => LineKind::AddFn(own),
@@ -282,10 +282,17 @@ pub enum StructKind {
     
     Case,
     Spawn,
+    
+    Abi,
 }
 
 
 pub fn struct_kind(head: &[Token]) -> StructKind {
+    if matches!(head.first(), Some(Token::Kw("add")))
+        && matches!(head.get(1), Some(Token::Ident(w)) if w == "abi")
+    {
+        return StructKind::Abi;
+    }
     if head.iter().any(|t| matches!(t, Token::Kw("spawn"))) {
         return StructKind::Spawn;
     }

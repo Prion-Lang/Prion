@@ -27,7 +27,7 @@ pub fn 形参观感(p: &Program) -> BTreeMap<(String, usize), bool> {
         }
     }
     
-    for _ in 0..16 {
+    loop {
         let mut 变 = false;
         for f in &p.functions {
             let 参 = 参序(f);

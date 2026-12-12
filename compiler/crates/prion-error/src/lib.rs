@@ -242,8 +242,8 @@ pub fn code_defaults(code: &str) -> (&'static str, &'static str) {
             "This is a fallback code from the intermediate representation layer; see the message and Fix for the concrete cause.",
         ),
         "E401" => (
-            "block calls must not form a cycle, and no block may be unreachable",
-            "If block A calls block B and block B calls back to A, both are referenced only by each other, so neither has a start and the program cannot reach them. Break one of the references (or make one block unreferenced).",
+            "the cause is stated first; it happened while lowering to LLVM at the given position",
+            "The backend failed after lexing, parsing and checking all passed. Read the first sentence for the concrete cause, and use the reported position to locate the statement; rerun with --mode debug for richer diagnostics.",
         ),
         "E402" => (
             "use a feature the backend supports",

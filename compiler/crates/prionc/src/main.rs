@@ -1345,10 +1345,24 @@ fn do_build_llvm(
         prion_llvm::flat_emit::emit_flat_object(ir, &flat, &obj, opt, mode == "debug", src_file)
     };
     if let Err(e) = 发射 {
+        if e.line > 0 {
+            let line_msg = if e.file.is_empty() {
+                format!("{} (at line {})", e.msg, e.line)
+            } else {
+                format!("{} (at {} line {})", e.msg, e.file, e.line)
+            };
+            return Err(fail101(render_coded(
+                prion_error::GenCode::E401.number(),
+                &line_msg,
+                e.line,
+                std::path::Path::new(src_file),
+                src_file,
+            )));
+        }
         return Err(fail101(render_nofile(
             prion_error::GenCode::E401.number(),
             "LLVM backend",
-            &e,
+            &e.msg,
             "fix the source and retry",
         )));
     }

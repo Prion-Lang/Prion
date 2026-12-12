@@ -103,15 +103,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prion-codegen"
-version = "0.3.0"
-dependencies = [
- "prion-error",
- "prion-ir",
- "prion-walk",
-]
-
-[[package]]
 name = "prion-error"
 version = "0.3.0"
 

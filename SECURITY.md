@@ -4,7 +4,7 @@
 
 Please do not open a public issue. Use GitHub's private vulnerability reporting:
 
-<https://github.com/yuxin-lin52/Prion/security/advisories/new>
+<https://github.com/Prion-Lang/Prion/security/advisories/new>
 
 Include the version (`prionc --version`), the smallest program that triggers the problem, and what you expected instead.
 

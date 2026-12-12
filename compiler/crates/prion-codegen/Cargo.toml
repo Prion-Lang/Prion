@@ -1,9 +1,0 @@
-[package]
-name = "prion-codegen"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-prion-error = { path = "../prion-error" }
-prion-ir = { path = "../prion-ir" }
-prion-walk = { path = "../prion-walk" }

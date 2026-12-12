@@ -211,7 +211,7 @@ def build(steps):
             art = os.path.join(SRC, "build", "release", "p_%s%s" % (k, ".exe" if IS_WIN else ""))
             s = build_one("Prion", [TOOLS["prionc"], "build", "p_" + k, "--mode", "release"], art)
             if s:
-                shutil.copyfile(art, exe(os.path.basename(art)))
+                shutil.copy2(art, exe(os.path.basename(art)))
                 sec += s
                 size += os.path.getsize(art)
         res["Prion"] = (sec, size)

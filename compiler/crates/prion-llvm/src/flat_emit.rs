@@ -6,7 +6,7 @@
 
 
 
-use crate::{slot_idx_of, 单选局部, Dbg, Lower};
+use crate::{slot_idx_of, 单选局部, 减一索引, Dbg, Lower};
 use prion_ir::flat::{Flat, FlatFn, Op, Tag};
 use prion_ir::{Exit, Function, MapKey, Place, Program, Ty, Value};
 use inkwell::context::Context;
@@ -115,6 +115,17 @@ pub fn emit_flat_object(
     opt: u32,
     debug: bool,
     file: &str,
+) -> Result<(), crate::BackendError> {
+    emit_flat_object_impl(p, flat, path, opt, debug, file).map_err(crate::be_err)
+}
+
+fn emit_flat_object_impl(
+    p: &Program,
+    flat: &Flat,
+    path: &Path,
+    opt: u32,
+    debug: bool,
+    file: &str,
 ) -> Result<(), String> {
     let opt = match opt {
         0 => OptimizationLevel::None,
@@ -184,6 +195,7 @@ pub fn emit_flat_object(
         release: !debug,
         funcs: std::collections::BTreeMap::new(),
         strings: std::collections::BTreeMap::new(),
+        extern_abis: crate::extern_abi_map(p),
         want: None,
         td,
         structs: std::collections::BTreeMap::new(),
@@ -201,9 +213,13 @@ pub fn emit_flat_object(
         值入列: p.值入列.clone(),
         owned_fields: p.owned_fields.clone(),
         树释放: std::collections::BTreeMap::new(),
+        字段释放: std::collections::BTreeMap::new(),
+        容器释放: std::collections::BTreeMap::new(),
     };
     lo.declare_types(p)?;
     lo.declare(p)?;
+    lo.声明树释放();
+    lo.建容器释放(p);
     lo.建树释放();
     crate::rt_emit::发射(&lo.ctx, &lo.module, 视窗, !debug, file)?;
     for (i, f) in p.functions.iter().enumerate() {
@@ -212,6 +228,9 @@ pub fn emit_flat_object(
     }
     
     lo.dbg = None;
+    if std::env::var("PRION_DUMP_PREVERIFY").as_deref() == Ok("1") {
+        let _ = std::fs::write(path.with_extension("preverify.ll"), lo.module.print_to_string().to_string());
+    }
     lo.module.verify().map_err(|e| format!("LLVM verification failed: {}", e.to_string()))?;
     
     if opt != OptimizationLevel::None {
@@ -458,6 +477,7 @@ impl<'ctx> Lower<'ctx> {
                 let 行 = ffn.lines.get(iid).copied().unwrap_or(0) as usize;
                 if 行 > 0 {
                     self.cur_line = 行;
+                    crate::LAST_POS.with(|c| c.set((行, "")));
                 }
                 self.want = want_of[iid].clone();
                 
@@ -646,6 +666,9 @@ impl<'ctx> Lower<'ctx> {
                     self.print(f, allocas, &vs)?;
                 } else if let Some(v) = self.builtin(f, allocas, name.as_str(), &vs)? {
                     记(迹, Some(v));
+                } else if self.extern_abis.contains_key(name.as_str()) {
+                    let r = self.call_extern(f, allocas, name.as_str(), &vs)?;
+                    记(迹, Some(r));
                 } else {
                     let mut vals = Vec::new();
                     for &id in &ids {
@@ -1122,10 +1145,7 @@ impl<'ctx> Lower<'ctx> {
                     let slot = self.to_slot(vraw)?;
                     if self.release {
                         let lp = lraw.into_pointer_value();
-                        let 位 = self
-                            .builder
-                            .build_int_sub(iraw.into_int_value(), self.ity().into_int_type().const_int(1, false), "idx")
-                            .map_err(|e| e.to_string())?;
+                        let 位 = 减一索引(&self.builder, self.ity().into_int_type(), iraw.into_int_value())?;
                         let 数据 = match self.列表字段(lp, 4)? {
                             BasicValueEnum::PointerValue(pp) => pp,
                             _ => return Err("list data pointer type is wrong".into()),
@@ -1424,6 +1444,7 @@ impl<'ctx> Lower<'ctx> {
         let mut vals = Vec::new();
         for e in elems {
             let v = self.value(f, allocas, e)?;
+            let v = self.提升聚合(v, &et)?;
             vals.push(self.to_slot(v)?);
         }
         let arr = self.stack_i64_arr(&vals)?;
@@ -1468,10 +1489,7 @@ impl<'ctx> Lower<'ctx> {
                     &[lv, iv],
                 );
             }
-            let 位 = self
-                .builder
-                .build_int_sub(iv.into_int_value(), self.ity().into_int_type().const_int(1, false), "idx")
-                .map_err(|e| e.to_string())?;
+            let 位 = 减一索引(&self.builder, self.ity().into_int_type(), iv.into_int_value())?;
             let 数据 = match self.列表字段(lv.into_pointer_value(), 4)? {
                 BasicValueEnum::PointerValue(pp) => pp,
                 _ => return Err("list data pointer type is wrong".into()),
@@ -1503,10 +1521,7 @@ impl<'ctx> Lower<'ctx> {
             return self.from_slot(c, &et);
         }
         
-        let 位 = self
-            .builder
-            .build_int_sub(iv.into_int_value(), self.ity().into_int_type().const_int(1, false), "idx")
-            .map_err(|e| e.to_string())?;
+        let 位 = 减一索引(&self.builder, self.ity().into_int_type(), iv.into_int_value())?;
         let 数据 = match self.列表字段(lv.into_pointer_value(), 4)? {
             BasicValueEnum::PointerValue(pp) => pp,
             _ => return Err("list data pointer type is wrong".into()),
@@ -1561,22 +1576,23 @@ impl<'ctx> Lower<'ctx> {
                         .into()
                 }
             };
-            let vv = self.value(f, allocas, v)?;
+            let raw = self.value(f, allocas, v)?;
+            let vv = self.提升聚合(raw, &vt)?;
             if vt == "str" {
                 let d = self.str_ref(vv)?;
                 self.call_rt(
                     "prion_map_put_s",
-                    &[self.pty(), self.ity(), self.pty(), self.ity()],
+                    &[self.pty(), self.ity(), self.pty(), self.ity(), self.ity()],
                     None,
-                    &[mv, kv, d.into(), self.ci(kty)],
+                    &[mv, kv, d.into(), self.ci(kty), self.ci(0)],
                 )?;
             } else {
                 let slot = self.to_slot(vv)?;
                 self.call_rt(
                     "prion_map_put_n",
-                    &[self.pty(), self.ity(), self.ity(), self.ity(), self.ity()],
+                    &[self.pty(), self.ity(), self.ity(), self.ity(), self.ity(), self.pty()],
                     None,
-                    &[mv, kv, slot.into(), self.ci(kty), self.ci(esz)],
+                    &[mv, kv, slot.into(), self.ci(kty), self.ci(esz), self.ctx.ptr_type(AddressSpace::default()).const_null().into()],
                 )?;
             }
         }

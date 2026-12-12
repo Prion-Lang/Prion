@@ -83,6 +83,26 @@ total 10
 hfn 42
 ```
 
+## External functions and custom ABIs
+
+Calling into another language starts with a named ABI definition, then external declarations bound to it:
+
+```prion
+add abi C:
+    int = int_32
+    str = c_str
+    conv = ccc
+;
+add outs(C) fn "puts" (s str) int
+```
+
+- The declaration still uses Prion types; the compiler converts arguments and the return value through the ABI rules.
+- Each `PrionType = representation` rule is used for both arguments and returns.
+- Representation words: `int_8`…`int_64`, `uint_8`…`uint_64`, `float_32`, `float_64`, `bool_8`, `c_str`, `by_value`, `by_ptr`.
+- `conv` accepts `ccc` (default), `win64`, `fastcc`.
+- ABI names are unique across the program: duplicate names, unknown ABIs, and boundary types without a rule are errors.
+- The old `add outs fn` form (without an ABI name) is rejected.
+
 ## Rules
 
 - Functions are defined before use: a call must come after its `add fn`. A declaration counts as defined; the body may follow later.
