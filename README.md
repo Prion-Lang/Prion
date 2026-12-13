@@ -1,6 +1,6 @@
 <h1 align="center">Prion</h1>
 
-<p align="center"><a href="https://github.com/yuxin-lin52/Prion/actions/workflows/build.yml"><img src="https://github.com/yuxin-lin52/Prion/actions/workflows/build.yml/badge.svg" alt="build"></a></p>
+<p align="center"><a href="https://github.com/Prion-Lang/Prion/actions/workflows/build.yml"><img src="https://github.com/Prion-Lang/Prion/actions/workflows/build.yml/badge.svg" alt="build"></a></p>
 
 <p align="center"><a href="README.zh-CN.md">中文</a> | English</p>
 
@@ -51,7 +51,7 @@ The model gives every programmer the same simple default: put the code in blocks
 
 ## Download
 
-Prebuilt compilers for Windows x64 and Linux x86_64 are published on the [releases page](https://github.com/yuxin-lin52/Prion/releases): `prionc-0.3.0-windows-x64.zip` and `prionc-0.3.0-linux-x64.tar.gz`. Each archive holds the compiler, a short README and the third-party notices.
+Prebuilt compilers for Windows x64 and Linux x86_64 are published on the [releases page](https://github.com/Prion-Lang/Prion/releases): `prionc-0.3.0-windows-x64.zip` and `prionc-0.3.0-linux-x64.tar.gz`. Each archive holds the compiler, a short README and the third-party notices.
 
 LLVM is linked into the compiler, so no separate LLVM installation is needed. Compiling a program additionally needs a C linker toolchain: `clang` on `PATH`, or `PRION_CC` pointing at one. On Windows the Microsoft Visual C++ runtime is required; it normally comes with clang or Visual Studio.
 
