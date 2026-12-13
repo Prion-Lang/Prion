@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/prion-icon.svg" width="120" height="120" alt="Prion"></p>
+<p align="center"><img src="docs/assets/prion-icon-round.svg" width="120" height="120" alt="Prion"></p>
 
 <h1 align="center">Prion</h1>
 
