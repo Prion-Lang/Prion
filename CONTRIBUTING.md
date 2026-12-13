@@ -4,10 +4,19 @@ Thanks for your interest. Prion is early: the syntax is not frozen and the langu
 
 中文讨论同样欢迎 — feel free to write in Chinese.
 
+## Where to ask
+
+- **Questions about installing, syntax, or an error message**: the Q&A category of Discussions. A pinned thread, "How to make a first contribution", is the place to start if you want to help but do not know where.
+- **A reproducibility question about a bug**: open an issue; the template asks what you ran and what the compiler printed.
+- There is no service-level agreement: the maintainer has a day job, so expect a reply within a few working days, not hours. A question left unanswered for a week is a failure on the maintainer's side, not yours — post again in the thread.
+
 ## What is welcome
 
 - Bug reports, with a minimal reproduction.
-- Documentation fixes: typos, wrong examples, unclear wording.
+- Documentation fixes: typos, wrong examples, unclear wording. These can go straight to a pull request.
+- Examples: a program that works, or one that should work and does not. `examples/` exists for this.
+- Benchmarks and comparison harnesses under `bench/`.
+- Tests and conformance cases under `tests/`.
 - Tooling around the language, such as editor support or build helpers. Open an issue first so the shape can be agreed on.
 
 ## What is not accepted
@@ -20,9 +29,17 @@ Open an issue describing the change. Pure fixes — a typo, an example that does
 
 ## What a pull request can change
 
-A pull request may touch `compiler/` and `docs/`. A check enforces this, and it is required before a merge: a pull request that changes anything else stays blocked.
+A pull request may touch `compiler/`, `docs/`, `examples/`, `tests/`, `bench/`, and the READMEs. A check enforces this, and it is required before a merge: a change outside those paths stays blocked.
 
-Workflow files, the licence, this document, the READMEs and the repository metadata are changed by the maintainer only. The one exception is an automated dependency update, which may also touch workflow files.
+| Path | Who may change it |
+|---|---|
+| `compiler/` | anyone, after agreeing on the change in an issue |
+| `docs/` | anyone; typo and example fixes need no issue |
+| `examples/`, `tests/`, `bench/` | anyone |
+| `README.md`, `README.zh-CN.md` | anyone, for corrections; the maintainer writes positioning |
+| `CHANGELOG.md`, `.github/`, `LICENSE`, `SECURITY.md`, this document | the maintainer only |
+
+An automated dependency update may also touch workflow files.
 
 ## Who can do what
 
@@ -63,9 +80,10 @@ The line states that you wrote the change, or have the right to submit it, and t
 AI assistance is allowed, with disclosure:
 
 - Using an assistant to answer questions, analyze, review, or refine is fine, and needs no disclosure.
-- A change whose code was **created** by a model is accepted when it is non-critical, well tested, and you can explain every line. Say so in the pull request.
-- Do not post model-generated issue text, review comments, or documentation as your own words.
+- A change whose code was **created** by a model is accepted when you can explain, in your own words, what it does and why. Say so in the pull request. "I checked it" is not an explanation; if your explanation does not match the code, a maintainer will ask again, and may close the pull request.
+- Do not post model-generated issue text, review comments, or documentation as your own words. Documentation and comments that only restate what a model produced are not accepted.
 - Your contributions are your responsibility. Blame cannot be placed on a model.
+- Nobody has to use an assistant to contribute here.
 
 ## Conduct
 
